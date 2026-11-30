@@ -3,6 +3,8 @@
 //! Architectural invariant: `spindle-gateway` depends ONLY on `spindle-core` traits and never
 //! imports concrete store, runtime, or IM adapter crates.
 
+mod copy;
+
 pub mod engine;
 pub mod http;
 pub mod mcp;

@@ -1,0 +1,256 @@
+use super::*;
+
+impl SpindleGateway {
+    pub(super) async fn start_turn(
+        self: &Arc<Self>,
+        active: &mut ActiveSession,
+        prompt: String,
+    ) -> SpindleResult<()> {
+        let session = &mut active.session;
+        self.set_state(session, SessionState::Working).await?;
+        let card = match self
+            .im
+            .start_stream_card(&session.thread, &session.title, "")
+            .await
+        {
+            Ok(card) => card,
+            Err(err) => {
+                self.fail_turn(active).await?;
+                return Err(err);
+            }
+        };
+        let outbound = self
+            .record_outbound(&session.thread, card.message_id())
+            .await;
+        active.turn = Some(Turn {
+            card,
+            markdown: String::new(),
+            tools: VecDeque::new(),
+        });
+        if let Err(err) = outbound {
+            self.fail_turn(active).await?;
+            return Err(err);
+        }
+
+        if let Err(err) = active.handle.prompt(&prompt).await {
+            self.fail_turn(active).await?;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(super) fn drive_agent_events(
+        self: &Arc<Self>,
+        live: LiveSession,
+        mut rx: mpsc::UnboundedReceiver<AgentEvent>,
+    ) {
+        let gateway = Arc::downgrade(self);
+        let live = Arc::downgrade(&live);
+        tokio::spawn(async move {
+            loop {
+                let event = rx.recv().await.unwrap_or(AgentEvent::Exited { code: None });
+                let exited = matches!(event, AgentEvent::Exited { .. });
+                let (Some(gateway), Some(live)) = (gateway.upgrade(), live.upgrade()) else {
+                    break;
+                };
+                let mut active = live.lock().await;
+                if active.exited {
+                    break;
+                }
+                if gateway.agent_event(&mut active, event).await.is_err() {
+                    tracing::warn!(session_id = %active.session.id, "Could not process a worker update");
+                }
+                if exited {
+                    gateway.active.write().await.remove(&active.session.id);
+                    break;
+                }
+            }
+        });
+    }
+
+    async fn agent_event(
+        self: &Arc<Self>,
+        active: &mut ActiveSession,
+        event: AgentEvent,
+    ) -> SpindleResult<()> {
+        let session = &active.session;
+        match event {
+            AgentEvent::ThoughtDelta { .. } => {}
+            AgentEvent::TextDelta { text } => {
+                if let Some(turn) = &mut active.turn {
+                    turn.markdown.push_str(&text);
+                    turn.render().await?;
+                }
+            }
+            AgentEvent::ToolCall {
+                tool_call_id,
+                title,
+                status,
+                summary,
+            } => {
+                let line = match status.as_str() {
+                    "completed" => format!("✓ {title}"),
+                    "failed" => format!("✗ {title}"),
+                    _ => format!("… {title}"),
+                };
+                if status == "completed" || status == "failed" {
+                    self.store.append_context(NewContextEntry {
+                        session_id: session.id.clone(), kind: ContextEntryKind::ToolCall,
+                        actor: worker(session), text: summary.unwrap_or_else(|| title.clone()),
+                        mentions: vec![], im_message_id: None, metadata: json!({"tool_call_id":tool_call_id, "title":title, "status":status})
+                    }).await?;
+                }
+                if let Some(turn) = &mut active.turn {
+                    turn.tools.retain(|(id, _)| *id != tool_call_id);
+                    turn.tools.push_back((tool_call_id, line));
+                    if turn.tools.len() > 3 {
+                        turn.tools.pop_front();
+                    }
+                    turn.render().await?;
+                }
+            }
+            AgentEvent::ApprovalRequested {
+                approval_id,
+                title,
+                summary,
+                options,
+            } => {
+                self.request_approval(active, approval_id, title, summary, options)
+                    .await?;
+            }
+            AgentEvent::TurnCompleted {
+                stop_reason,
+                final_text,
+            } => {
+                active.approvals.clear();
+                let turn = active.turn.take();
+                let mut text = final_text;
+                if text.is_empty()
+                    && let Some(turn) = &turn
+                {
+                    text = turn.markdown.clone();
+                }
+                let display = match turn {
+                    Some(turn) => turn
+                        .card
+                        .finish(&session.title, &text, "done")
+                        .await
+                        .map(|_| turn.card.message_id().to_owned()),
+                    None => {
+                        self.im
+                            .post_in_thread(
+                                &session.thread,
+                                OutboundMessage {
+                                    text: text.clone(),
+                                    mentions: vec![],
+                                    author_label: None,
+                                },
+                            )
+                            .await
+                    }
+                };
+                if let Ok(id) = &display {
+                    self.record_outbound(&session.thread, id).await?;
+                }
+                let payload = json!({"stop_reason":stop_reason, "final_text":text});
+                self.store
+                    .append_context(NewContextEntry {
+                        session_id: session.id.clone(),
+                        kind: ContextEntryKind::Message,
+                        actor: worker(session),
+                        text,
+                        mentions: vec![],
+                        im_message_id: display.as_ref().ok().cloned(),
+                        metadata: json!({"stop_reason":stop_reason}),
+                    })
+                    .await?;
+                self.set_state(&mut active.session, SessionState::Done)
+                    .await?;
+                self.emit(&active.session.id, EventKind::TurnCompleted, payload)
+                    .await?;
+                self.start_queued(active).await;
+                display?;
+            }
+            AgentEvent::Error { .. } => {
+                if active.session.state != SessionState::Failed {
+                    self.fail_turn(active).await?;
+                }
+                self.start_queued(active).await;
+            }
+            AgentEvent::Exited { code } => {
+                active.exited = true;
+                if code != Some(0) {
+                    if active.session.state != SessionState::Failed {
+                        self.fail_turn(active).await?;
+                    }
+                } else {
+                    if let Some(turn) = active.turn.take() {
+                        let _ = turn
+                            .card
+                            .finish(&session.title, &turn.markdown, "closed")
+                            .await;
+                    }
+                    self.set_state(&mut active.session, SessionState::Closed)
+                        .await?;
+                    self.emit(
+                        &active.session.id,
+                        EventKind::SessionClosed,
+                        json!({"code":code}),
+                    )
+                    .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn start_queued(self: &Arc<Self>, active: &mut ActiveSession) {
+        while let Some(prompt) = active.queued.pop_front() {
+            if self.start_turn(active, prompt).await.is_ok() {
+                break;
+            }
+            tracing::warn!(session_id = %active.session.id, "Could not start a queued turn");
+        }
+    }
+
+    pub(super) async fn fail_turn(&self, active: &mut ActiveSession) -> SpindleResult<()> {
+        let session = &mut active.session;
+        let message = crate::copy::text().failed;
+        let display = match active.turn.take() {
+            Some(turn) => turn.card.finish(&session.title, message, "failed").await,
+            None => match self
+                .im
+                .post_status_note(&session.thread, &session.title, message)
+                .await
+            {
+                Ok(id) => self.record_outbound(&session.thread, &id).await,
+                Err(err) => Err(err),
+            },
+        };
+        active.approvals.clear();
+        self.set_state(session, SessionState::Failed).await?;
+        self.emit(
+            &session.id,
+            EventKind::SessionFailed,
+            json!({"message":message}),
+        )
+        .await?;
+        display
+    }
+}
+
+impl Turn {
+    async fn render(&self) -> SpindleResult<()> {
+        if self.tools.is_empty() {
+            return self.card.update_markdown(&self.markdown).await;
+        }
+        let mut body = self.markdown.clone();
+        for (_, line) in &self.tools {
+            if !body.is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str(line);
+        }
+        self.card.update_markdown(&body).await
+    }
+}

@@ -1,13 +1,187 @@
-//! Streamable HTTP MCP JSON-RPC 2.0 handler (`/mcp`).
+//! Stateless Streamable HTTP MCP, protocol version 2025-03-26.
 
-use crate::engine::SpindleGateway;
+use crate::engine::*;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use spindle_core::{EventKind, EventQuery, SpindleError};
 use std::sync::Arc;
 
-pub async fn handle_mcp_request(_gateway: Arc<SpindleGateway>, _body: Value) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": Value::Null,
-        "error": { "code": -32601, "message": "MCP endpoint not implemented yet" }
-    })
+#[derive(Default, Deserialize)]
+pub(crate) struct SessionsQuery {
+    #[serde(default)]
+    pub include_closed: bool,
+}
+
+pub async fn handle_mcp_request(gateway: Arc<SpindleGateway>, body: Value) -> Value {
+    match body {
+        Value::Array(items) if !items.is_empty() => {
+            let mut replies = Vec::new();
+            for item in items {
+                let reply = request(&gateway, item).await;
+                if !reply.is_null() {
+                    replies.push(reply);
+                }
+            }
+            if replies.is_empty() {
+                Value::Null
+            } else {
+                Value::Array(replies)
+            }
+        }
+        value => request(&gateway, value).await,
+    }
+}
+
+pub(crate) fn error(id: Value, code: i32, message: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+}
+
+async fn request(gateway: &Arc<SpindleGateway>, body: Value) -> Value {
+    let method = body.get("method").and_then(Value::as_str);
+    let id = body.get("id");
+    if body["jsonrpc"] != "2.0"
+        || method.is_none()
+        || id.is_some_and(|v| !(v.is_string() || v.is_i64() || v.is_u64()))
+    {
+        return error(Value::Null, -32600, "Invalid request");
+    }
+    let Some(id) = id else { return Value::Null };
+    let result = match method.unwrap() {
+        "initialize" => json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},
+            "serverInfo":{"name":"spindle","version":env!("CARGO_PKG_VERSION")}}),
+        "notifications/initialized" => Value::Null,
+        "ping" => json!({}),
+        "tools/list" => json!({"tools": tool_schemas()}),
+        "tools/call" => {
+            let params = &body["params"];
+            let Some(name) = params["name"].as_str() else {
+                return error(id.clone(), -32602, "Missing tool name");
+            };
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if !args.is_object() {
+                return error(id.clone(), -32602, "Expected an arguments object");
+            }
+            match call(gateway, name, args).await {
+                Ok(value) => tool_result(value, false),
+                Err(CallError::Params(message)) => return error(id.clone(), -32602, &message),
+                Err(CallError::Domain(err)) => {
+                    tool_result(json!({"error":crate::http::public_message(&err)}), true)
+                }
+            }
+        }
+        _ => return error(id.clone(), -32601, "Method not found"),
+    };
+    json!({"jsonrpc":"2.0","id":id,"result":result})
+}
+
+fn tool_result(value: Value, is_error: bool) -> Value {
+    json!({"content":[{"type":"text","text":serde_json::to_string_pretty(&value).expect("JSON value")}],"isError":is_error})
+}
+
+enum CallError {
+    Params(String),
+    Domain(SpindleError),
+}
+
+impl From<SpindleError> for CallError {
+    fn from(err: SpindleError) -> Self {
+        Self::Domain(err)
+    }
+}
+
+fn args<T: DeserializeOwned>(value: Value) -> Result<T, CallError> {
+    serde_json::from_value(value).map_err(|e| CallError::Params(e.to_string()))
+}
+
+fn output<T: Serialize>(result: T) -> Result<Value, CallError> {
+    serde_json::to_value(result)
+        .map_err(|e| CallError::Domain(SpindleError::Internal(e.to_string())))
+}
+
+async fn call(gateway: &Arc<SpindleGateway>, name: &str, input: Value) -> Result<Value, CallError> {
+    match name {
+        "spindle_spawn" => output(gateway.spawn_session(args(input)?).await?),
+        "spindle_post" => output(gateway.post_message(args(input)?).await?),
+        "spindle_approve" => output(gateway.approve(args(input)?).await?),
+        "spindle_context" => output(gateway.get_context(args(input)?).await?),
+        "spindle_events" => output(gateway.query_events(args::<EventQuery>(input)?).await?),
+        "spindle_sessions" => output(
+            gateway
+                .list_sessions(args::<SessionsQuery>(input)?.include_closed)
+                .await?,
+        ),
+        "spindle_close" => output(gateway.close_session(args(input)?).await?),
+        _ => Err(CallError::Params("Unknown tool".into())),
+    }
+}
+
+fn tool_schemas() -> Value {
+    let string = json!({"type":"string"});
+    let boolean = json!({"type":"boolean"});
+    let limit = json!({"type":"integer","minimum":0});
+    let strings = json!({"type":"array","items":string});
+    let kinds = json!({"type":"array","items":{"type":"string","enum":[EventKind::SessionCreated,
+        EventKind::StateChanged, EventKind::MessagePosted, EventKind::Mentioned, EventKind::ApprovalRequested,
+        EventKind::ApprovalResolved, EventKind::TurnCompleted, EventKind::SessionFailed, EventKind::SessionClosed]}});
+    let actor = json!({"type":"object","properties":{"kind":{"enum":["human","host_bot","worker_agent","system"]},
+        "id":string,"name":string},"required":["kind","id","name"]});
+    let mention = json!({"type":"object","properties":{"id":string,"name":string,"is_worker":boolean},"required":["id","name"]});
+    let target = json!({"oneOf":[
+        {"type":"object","properties":{"kind":{"const":"group"},"chat_id":string},"required":["kind","chat_id"]},
+        {"type":"object","properties":{"kind":{"const":"direct_user"},"owner_open_id":string,
+        "collaborator_open_ids":strings,"p2p_chat_id":string},"required":["kind","owner_open_id"]}]});
+    let tool = |name: &str, description: &str, properties: Value, required: &[&str]| json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required}});
+    json!([
+        tool(
+            "spindle_spawn",
+            "Start a worker session in a new thread.",
+            json!({"title":string,"target":target,
+            "cwd":string,"command":string,"args":strings,"model":string,"env":{"type":"object","additionalProperties":string},
+            "prompt":string,"watch_events":kinds,"initiated_by":actor,"metadata":{}}),
+            &["title", "target", "cwd"]
+        ),
+        tool(
+            "spindle_post",
+            "Post to a thread. Mention the worker to start a turn.",
+            json!({"session_id":string,"text":string,
+            "sender":actor,"mentions":{"type":"array","items":mention},"mention_worker":boolean}),
+            &["session_id", "text"]
+        ),
+        tool(
+            "spindle_approve",
+            "Resolve a pending approval.",
+            json!({"approval_id":string,"option_id":string,
+            "cancelled":boolean,"resolved_by":actor}),
+            &["approval_id", "option_id"]
+        ),
+        tool(
+            "spindle_context",
+            "Read a session's context in order.",
+            json!({"session_id":string,"after_entry_id":{"type":"integer"},"limit":limit}),
+            &["session_id"]
+        ),
+        tool(
+            "spindle_events",
+            "Read events after a sequence number.",
+            json!({"session_id":string,"after_seq":limit,
+            "kinds":kinds,"limit":limit}),
+            &[]
+        ),
+        tool(
+            "spindle_sessions",
+            "List sessions.",
+            json!({"include_closed":boolean}),
+            &[]
+        ),
+        tool(
+            "spindle_close",
+            "Close a worker session.",
+            json!({"session_id":string,"summary":string}),
+            &["session_id"]
+        )
+    ])
 }
