@@ -417,7 +417,7 @@ impl SpindleGateway {
             )
             .await?;
         self.record_outbound(&session.thread, &id).await?;
-        let notify = !mentions.is_empty();
+        let notify = mentions.iter().any(|m| !is_worker(&session, m));
         let entry = self
             .message(&session, sender, req.text, mentions, id, notify)
             .await?;
