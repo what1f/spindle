@@ -1,0 +1,25 @@
+[package]
+name = "spindle-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "spindle"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+spindle-acp.workspace = true
+spindle-core.workspace = true
+spindle-gateway.workspace = true
+spindle-im-feishu.workspace = true
+spindle-store.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

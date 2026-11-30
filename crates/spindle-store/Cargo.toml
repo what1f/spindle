@@ -1,0 +1,13 @@
+[package]
+name = "spindle-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+spindle-core.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
