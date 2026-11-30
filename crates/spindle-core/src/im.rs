@@ -123,7 +123,12 @@ pub trait ImTransport: Send + Sync {
     ) -> SpindleResult<()>;
 
     /// Optionally update the P2P entry card or thread status on close.
-    async fn post_status_note(&self, thread: &ThreadRef, title: &str, body: &str) -> SpindleResult<String> {
+    async fn post_status_note(
+        &self,
+        thread: &ThreadRef,
+        title: &str,
+        body: &str,
+    ) -> SpindleResult<String> {
         self.post_in_thread(
             thread,
             OutboundMessage {

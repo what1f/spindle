@@ -13,8 +13,8 @@ pub use im::{
 };
 pub use model::{
     Actor, ActorKind, ApprovalDecision, ApprovalOption, ApprovalRecord, ApprovalStatus,
-    ContextEntry, ContextEntryKind, EventKind, EventQuery, Mention, NewContextEntry,
-    SessionRecord, SessionState, SpindleEvent, ThreadRef, ThreadTarget,
+    ContextEntry, ContextEntryKind, EventKind, EventQuery, Mention, NewContextEntry, SessionRecord,
+    SessionState, SpindleEvent, ThreadRef, ThreadTarget,
 };
 pub use runtime::{AgentEvent, AgentRuntime, AgentSessionHandle, SpawnAgentSpec};
 pub use store::SpindleStore;
