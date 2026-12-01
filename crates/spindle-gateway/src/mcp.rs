@@ -104,6 +104,19 @@ fn output<T: Serialize>(result: T) -> Result<Value, CallError> {
 
 async fn call(gateway: &Arc<SpindleGateway>, name: &str, input: Value) -> Result<Value, CallError> {
     match name {
+        "spindle_agents" => Ok(gateway.list_agents()),
+        "spindle_cancel" => {
+            #[derive(Deserialize)]
+            struct CancelRequest {
+                session_id: spindle_core::SessionId,
+            }
+            output(
+                gateway
+                    .cancel_turn(&args::<CancelRequest>(input)?.session_id)
+                    .await?,
+            )
+        }
+        "spindle_ask_user" => output(gateway.ask_user(args(input)?).await?),
         "spindle_spawn" => output(gateway.spawn_session(args(input)?).await?),
         "spindle_post" => output(gateway.post_message(args(input)?).await?),
         "spindle_approve" => output(gateway.approve(args(input)?).await?),
@@ -126,7 +139,7 @@ fn tool_schemas() -> Value {
     let strings = json!({"type":"array","items":string});
     let kinds = json!({"type":"array","items":{"type":"string","enum":[EventKind::SessionCreated,
         EventKind::StateChanged, EventKind::MessagePosted, EventKind::Mentioned, EventKind::ApprovalRequested,
-        EventKind::ApprovalResolved, EventKind::TurnCompleted, EventKind::SessionFailed, EventKind::SessionClosed]}});
+        EventKind::ApprovalResolved, EventKind::QuestionAsked, EventKind::QuestionAnswered, EventKind::TurnCancelled, EventKind::TurnCompleted, EventKind::SessionFailed, EventKind::SessionClosed]}});
     let actor = json!({"type":"object","properties":{"kind":{"enum":["human","host_bot","worker_agent","system"]},
         "id":string,"name":string},"required":["kind","id","name"]});
     let mention = json!({"type":"object","properties":{"id":string,"name":string,"is_worker":boolean},"required":["id","name"]});
@@ -135,22 +148,43 @@ fn tool_schemas() -> Value {
         {"type":"object","properties":{"kind":{"const":"direct_user"},"owner_open_id":string,
         "collaborator_open_ids":strings,"p2p_chat_id":string},"required":["kind","owner_open_id"]}]});
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required}});
+    let question_option = json!({"type":"object","properties":{"id":string,"label":string,"description":string},"required":["id","label"]});
     json!([
+        tool(
+            "spindle_agents",
+            "List configured agent presets.",
+            json!({}),
+            &[]
+        ),
+        tool(
+            "spindle_cancel",
+            "Cancel the current turn.",
+            json!({"session_id":string}),
+            &["session_id"]
+        ),
+        tool(
+            "spindle_ask_user",
+            "Ask a question and wait for an answer.",
+            json!({"session_id":string,"title":string,"prompt":string,
+                   "options":{"type":"array","items":question_option},"multi_select":boolean,
+                   "allow_free_text":boolean,"placeholder":string,"timeout_secs":limit}),
+            &["session_id", "prompt"]
+        ),
         tool(
             "spindle_spawn",
             "Start or attach a worker session (acp, herdr, or rex) in a new thread.",
-            json!({"title":string,"target":target,
+            json!({"agent":string,"title":string,"target":target,
             "cwd":string,"runtime":{"type":"string","enum":["acp","herdr","rex"]},
             "attach_ref":string,"enable_hooks":boolean,
-            "command":string,"args":strings,"model":string,"env":{"type":"object","additionalProperties":string},
+            "command":string,"args":strings,"extra_args":strings,"model":string,"env":{"type":"object","additionalProperties":string},
             "prompt":string,"watch_events":kinds,"initiated_by":actor,"metadata":{}}),
-            &["title", "target", "cwd"]
+            &["cwd"]
         ),
         tool(
             "spindle_post",
             "Post to a thread. Mention the worker to start a turn.",
             json!({"session_id":string,"text":string,
-            "sender":actor,"mentions":{"type":"array","items":mention},"mention_worker":boolean}),
+            "sender":actor,"mentions":{"type":"array","items":mention},"mention_worker":boolean,"interrupt":boolean}),
             &["session_id", "text"]
         ),
         tool(

@@ -22,10 +22,5 @@
   "approval": "Approval requested",
   "missing_approval": "Approval request",
   "failed": "The command failed.",
-  "approval_labels": [
-    "Allow (Enter)",
-    "Allow (y)",
-    "Reject (Esc)",
-    "Reject (n)"
-  ]
+  "approval_labels": ["Allow", "Reject"]
 }

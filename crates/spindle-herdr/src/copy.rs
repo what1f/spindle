@@ -12,7 +12,7 @@ pub(crate) struct Messages {
     pub missing_approval: &'static str,
     pub hook_setup: &'static str,
     pub failed: &'static str,
-    pub approval_labels: [&'static str; 4],
+    pub approval_labels: [&'static str; 2],
 }
 
 pub(crate) fn messages() -> &'static Messages {

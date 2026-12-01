@@ -77,14 +77,13 @@ fn discover_codex(home: &Path, cwd: &str, cutoff: SystemTime) -> Option<PathBuf>
     let normalized_cwd = normalize_path(cwd);
     let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
     collect_recent_jsonl(&base, cutoff, 4, &mut candidates);
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
 
-    for (_, path) in candidates.into_iter().take(24) {
-        if codex_session_matches_cwd(&path, &normalized_cwd) {
-            return Some(path);
-        }
-    }
-    None
+    candidates
+        .into_iter()
+        .take(24)
+        .map(|(_, path)| path)
+        .find(|path| codex_session_matches_cwd(path, &normalized_cwd))
 }
 
 fn codex_session_matches_cwd(path: &Path, normalized_cwd: &str) -> bool {

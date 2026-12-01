@@ -26,7 +26,7 @@ pub(crate) struct Messages {
     pub approval: &'static str,
     pub missing_approval: &'static str,
     pub failed: &'static str,
-    pub approval_labels: [&'static str; 4],
+    pub approval_labels: [&'static str; 2],
 }
 
 pub(crate) fn copy() -> &'static Messages {

@@ -8,5 +8,5 @@
   "missing_approval": "此请求已失效。",
   "hook_setup": "无法准备会话。",
   "failed": "任务失败。",
-  "approval_labels": ["允许 (Enter)", "允许 (y)", "拒绝 (Esc)", "拒绝 (n)"]
+  "approval_labels": ["允许", "拒绝"]
 }

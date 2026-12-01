@@ -1,36 +1,60 @@
+mod interactive;
+pub(crate) use interactive::{approval, question};
+
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use reqwest::Method;
 use serde::Serialize;
 use serde_json::{Value, json};
-use spindle_core::{ApprovalCardSpec, CreateThreadRequest, SpindleResult, StreamCardHandle};
+use spindle_core::{CopyOverrides, CreateThreadRequest, SpindleResult, StreamCardHandle};
 use tokio::{sync::Mutex, time::Instant};
 
 use crate::client::{Client, required};
 
 #[derive(Serialize)]
-struct LocalizedText {
-    en_us: &'static str,
-    zh_cn: &'static str,
+struct LocalizedText<'a> {
+    en_us: &'a str,
+    zh_cn: &'a str,
 }
 
-const OPEN_CHAT: LocalizedText = LocalizedText {
-    en_us: "Open chat",
-    zh_cn: "打开群聊",
-};
-const SUBMITTED: LocalizedText = LocalizedText {
-    en_us: "Submitted",
-    zh_cn: "已提交",
-};
+impl<'a> LocalizedText<'a> {
+    fn new(copy: &CopyOverrides, custom: Option<&'a str>, en: &'a str, zh: &'a str) -> Self {
+        let fixed = custom
+            .filter(|s| !s.trim().is_empty())
+            .or(match copy.locale.as_deref() {
+                Some("en") => Some(en),
+                Some("zh") => Some(zh),
+                _ => None,
+            });
+        Self {
+            en_us: fixed.unwrap_or(en),
+            zh_cn: fixed.unwrap_or(zh),
+        }
+    }
 
-fn card(title: &str, elements: Vec<Value>, color: &str) -> Value {
+    fn plain(&self) -> Value {
+        json!({"tag":"plain_text", "content":self.en_us, "i18n_content":self})
+    }
+}
+
+fn plain(text: &str) -> Value {
+    json!({"tag":"plain_text","content":text})
+}
+
+fn card(title: Value, elements: Vec<Value>, color: &str) -> Value {
     json!({
         "schema":"2.0",
         "config":{"update_multi":true},
-        "header":{"title":{"tag":"plain_text","content":title},"template":color},
+        "header":{"title":title,"template":color},
         "body":{"elements":elements}
     })
+}
+
+fn localized_card(title: Value, elements: Vec<Value>, color: &str) -> Value {
+    let mut card = card(title, elements, color);
+    card["config"]["locales"] = json!(["en_us", "zh_cn"]);
+    card
 }
 
 fn markdown(text: &str) -> Value {
@@ -43,56 +67,40 @@ pub(crate) fn root(req: &CreateThreadRequest) -> Value {
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(markdown);
-    let mut card = card(&req.title, elements.into_iter().collect(), "blue");
+    let mut card = card(plain(&req.title), elements.into_iter().collect(), "blue");
     if let Some(subtitle) = req.subtitle.as_deref().filter(|s| !s.is_empty()) {
         card["header"]["subtitle"] = json!({"tag":"plain_text","content":subtitle});
     }
     card
 }
 
-pub(crate) fn entry(title: &str, url: &str) -> Value {
+pub(crate) fn entry(title: &str, url: &str, copy: &CopyOverrides) -> Value {
+    let label = LocalizedText::new(
+        copy,
+        copy.open_chat_label.as_deref(),
+        "Open chat",
+        "打开群聊",
+    );
     let button = json!({
-        "tag":"button","type":"primary","text":{"tag":"plain_text","content":OPEN_CHAT.en_us,
-            "i18n_content":OPEN_CHAT},
+        "tag":"button","type":"primary","text":label.plain(),
         "behaviors":[{"type":"open_url","default_url":url}]
     });
-    let mut card = card(title, vec![button], "blue");
-    card["config"]["locales"] = json!(["en_us", "zh_cn"]);
-    card
+    localized_card(plain(title), vec![button], "blue")
 }
 
-pub(crate) fn submitted() -> Value {
-    json!({"toast":{"type":"success","content":SUBMITTED.en_us,"i18n":SUBMITTED}})
-}
-
-pub(crate) fn approval(spec: ApprovalCardSpec) -> Value {
-    let mut elements = Vec::new();
-    if !spec.summary.is_empty() {
-        elements.push(markdown(&spec.summary));
-    }
-    for option in spec.options {
-        let style = if option.kind.starts_with("allow") {
-            "primary"
-        } else if option.kind.starts_with("reject") {
-            "danger"
-        } else {
-            "default"
-        };
-        elements.push(json!({"tag":"button","type":style,"text":{"tag":"plain_text","content":option.label},
-            "behaviors":[{"type":"callback","value":{"spindle_action":"approve",
-                "session_id":spec.session_id,"approval_id":spec.approval_id,"option_id":option.option_id}}]}));
-    }
-    card(&spec.title, elements, "orange")
+pub(crate) fn submitted(copy: &CopyOverrides) -> Value {
+    let text = LocalizedText::new(copy, copy.submitted_toast.as_deref(), "Submitted", "已提交");
+    json!({"toast":{"type":"success","content":text.en_us,"i18n":text}})
 }
 
 pub(crate) fn resolved(title: &str, summary: &str) -> Value {
-    card(title, vec![markdown(summary)], "grey")
+    card(plain(title), vec![markdown(summary)], "grey")
 }
 
 fn progress(title: &str, body: &str, color: &str) -> Value {
     let mut element = markdown(body);
     element["element_id"] = json!("stream_md");
-    card(title, vec![element], color)
+    card(plain(title), vec![element], color)
 }
 
 fn entity(card: &Value) -> Value {

@@ -10,8 +10,9 @@ use async_trait::async_trait;
 use client::{Client, field, required};
 use serde_json::json;
 use spindle_core::{
-    ApprovalCardSpec, BotIdentity, CreateThreadRequest, ImPlatform, ImTransport, InboundImEvent,
-    OutboundMessage, SpindleError, SpindleResult, StreamCardHandle, ThreadRef, ThreadTarget,
+    ApprovalCardSpec, AskUserQuestionSpec, BotIdentity, CopyOverrides, CreateThreadRequest,
+    ImPlatform, ImTransport, InboundImEvent, OutboundMessage, SpindleError, SpindleResult,
+    StreamCardHandle, ThreadRef, ThreadTarget,
 };
 use tokio::sync::{Mutex, mpsc};
 
@@ -21,6 +22,7 @@ pub struct FeishuConfig {
     pub app_secret: String,
     /// Defaults to https://open.feishu.cn.
     pub base_url: String,
+    pub copy: CopyOverrides,
 }
 
 impl std::fmt::Debug for FeishuConfig {
@@ -37,7 +39,13 @@ impl FeishuConfig {
             app_id: app_id.into(),
             app_secret: app_secret.into(),
             base_url: "https://open.feishu.cn".into(),
+            copy: CopyOverrides::default(),
         }
+    }
+
+    pub fn with_copy(mut self, copy: CopyOverrides) -> Self {
+        self.copy = copy;
+        self
     }
 }
 
@@ -132,7 +140,7 @@ impl ImTransport for FeishuTransport {
                 .send_card(
                     kind,
                     id,
-                    cardkit::entry(&req.title, &url),
+                    cardkit::entry(&req.title, &url, self.client.copy()),
                     &format!("{}-entry", req.session_id),
                 )
                 .await?;
@@ -211,12 +219,37 @@ impl ImTransport for FeishuTransport {
             .reply(
                 &thread.root_message_id,
                 "interactive",
-                cardkit::approval(spec),
+                cardkit::approval(&spec, self.client.copy()),
             )
             .await
     }
 
     async fn update_approval_card(
+        &self,
+        message_id: &str,
+        title: &str,
+        resolution_markdown: &str,
+    ) -> SpindleResult<()> {
+        self.client
+            .patch_card(message_id, cardkit::resolved(title, resolution_markdown))
+            .await
+    }
+
+    async fn post_question_card(
+        &self,
+        thread: &ThreadRef,
+        spec: AskUserQuestionSpec,
+    ) -> SpindleResult<String> {
+        self.client
+            .reply(
+                &thread.root_message_id,
+                "interactive",
+                cardkit::question(&spec, self.client.copy()),
+            )
+            .await
+    }
+
+    async fn update_question_card(
         &self,
         message_id: &str,
         title: &str,

@@ -1,4 +1,5 @@
 mod approvals;
+mod questions;
 mod requests;
 mod turns;
 
@@ -7,7 +8,7 @@ use serde_json::{Value, json};
 use spindle_core::*;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use tokio::sync::{Mutex, OnceCell, RwLock, broadcast, mpsc};
+use tokio::sync::{Mutex, OnceCell, RwLock, broadcast, mpsc, oneshot};
 
 pub use requests::*;
 
@@ -17,6 +18,9 @@ struct ActiveSession {
     turn: Option<Turn>,
     queued: VecDeque<String>,
     approvals: HashMap<ApprovalId, Vec<ApprovalOption>>,
+    hook_approvals: HashMap<ApprovalId, oneshot::Sender<ApprovalDecision>>,
+    pending_questions: HashMap<QuestionId, questions::PendingQuestion>,
+    discard_cancelled_updates: bool,
     exited: bool,
 }
 
@@ -106,6 +110,18 @@ impl SpindleGateway {
         &self.config
     }
 
+    fn messages(&self) -> &'static crate::copy::Messages {
+        crate::copy::text(self.config.copy.locale.as_deref())
+    }
+
+    pub fn list_agents(&self) -> Value {
+        // The launch environment can contain credentials.
+        let agents: serde_json::Map<_, _> = self.config.agents.iter().map(|(name, p)| {
+            (name.clone(), json!({"runtime":p.runtime,"command":p.command,"args":p.args,"model":p.model,"hooks":p.hooks}))
+        }).collect();
+        json!({"default_agent": self.config.default_agent, "agents": agents})
+    }
+
     async fn bot(&self) -> SpindleResult<&BotIdentity> {
         self.bot.get_or_try_init(|| self.im.bot_identity()).await
     }
@@ -181,7 +197,7 @@ impl SpindleGateway {
                     .message(&session, sender, text, mentions, message_id, notify)
                     .await?;
                 if let Some(active) = active.as_deref_mut() {
-                    self.trigger(active, &entry).await?;
+                    self.trigger(active, &entry, false).await?;
                 }
                 Ok(())
             }
@@ -206,13 +222,42 @@ impl SpindleGateway {
                 )
                 .await
             }
-            InboundImEvent::QuestionAnswered { .. } => Ok(()),
+            InboundImEvent::QuestionAnswered {
+                platform,
+                session_id,
+                question_id,
+                selected_option_ids,
+                free_text,
+                cancelled,
+                operator,
+            } => {
+                if platform == self.im.platform() {
+                    self.answer_question(
+                        &session_id,
+                        AnswerQuestionRequest {
+                            question_id,
+                            selected_option_ids,
+                            free_text,
+                            cancelled,
+                            answered_by: Some(operator),
+                        },
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
         }
     }
 
-    async fn create_thread(&self, req: &SpawnRequest, id: &SessionId) -> SpindleResult<ThreadRef> {
+    async fn create_thread(
+        &self,
+        target: &ThreadTarget,
+        title: &str,
+        prompt: Option<String>,
+        id: &SessionId,
+    ) -> SpindleResult<ThreadRef> {
         let platform = self.im.platform();
-        let owner = match &req.target {
+        let owner = match target {
             ThreadTarget::DirectUser { owner_open_id, .. } => Some(owner_open_id),
             ThreadTarget::Group { .. } => None,
         };
@@ -230,11 +275,11 @@ impl SpindleGateway {
             .im
             .create_thread(CreateThreadRequest {
                 session_id: id.clone(),
-                target: req.target.clone(),
+                target: target.clone(),
                 existing_topic_group_id,
-                title: req.title.clone(),
+                title: title.to_owned(),
                 subtitle: None,
-                initial_prompt: req.prompt.clone(),
+                initial_prompt: prompt,
             })
             .await?;
         if let Some(owner) = owner {
@@ -254,33 +299,96 @@ impl SpindleGateway {
         self: &Arc<Self>,
         mut req: SpawnRequest,
     ) -> SpindleResult<SessionRecord> {
+        let preset =
+            if let Some(name) = &req.agent {
+                Some(self.config.agents.get_key_value(name).ok_or_else(|| {
+                    SpindleError::NotFound(self.messages().agent_not_found.into())
+                })?)
+            } else if req.runtime.is_none() && req.command.is_none() && req.attach_ref.is_none() {
+                self.config
+                    .default_agent
+                    .as_ref()
+                    .and_then(|name| self.config.agents.get_key_value(name))
+            } else {
+                None
+            };
+        let preset_name = preset.map(|(name, _)| name.as_str());
+        let preset = preset.map(|(_, preset)| preset);
+        let attached_runtime = req.attach_ref.as_deref().map(|reference| {
+            if reference.contains("block:") {
+                "rex"
+            } else {
+                "herdr"
+            }
+        });
         let runtime_name = req
             .runtime
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(self.default_runtime.as_str());
+            .or(attached_runtime)
+            .or_else(|| preset.map(|p| p.runtime.as_str()))
+            .unwrap_or(&self.default_runtime);
         let runtime = self.runtimes.get(runtime_name).cloned().ok_or_else(|| {
             SpindleError::InvalidInput(format!("Unknown runtime '{runtime_name}'"))
         })?;
+        let target = req
+            .target
+            .as_ref()
+            .or(self.config.default_target.as_ref())
+            .ok_or_else(|| SpindleError::InvalidInput(self.messages().missing_target.into()))?;
+        let is_default_acp = runtime.kind() == "acp";
+        let mut args = match preset {
+            Some(p) => req.args.unwrap_or_else(|| p.args.clone()),
+            None if req.command.is_none()
+                && is_default_acp
+                && req.args.as_ref().is_none_or(Vec::is_empty) =>
+            {
+                self.config.default_agent_args.clone()
+            }
+            None => req.args.unwrap_or_default(),
+        };
+        args.extend(req.extra_args);
+        let command = req
+            .command
+            .or_else(|| preset.map(|p| p.command.clone()))
+            .unwrap_or_else(|| {
+                if is_default_acp {
+                    self.config.default_agent_command.clone()
+                } else {
+                    String::new()
+                }
+            });
+        let enable_hooks = req
+            .enable_hooks
+            .unwrap_or_else(|| preset.is_some_and(|p| p.hooks));
+        let mut env = preset.map(|p| p.env.clone()).unwrap_or_default();
+        env.extend(req.env);
+        req.prompt = req.prompt.filter(|p| !p.trim().is_empty());
+        let title = req
+            .title
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if let Some(prompt) = &req.prompt {
+                    return prompt.trim().chars().take(36).collect();
+                }
+                let name = preset_name.unwrap_or(if command.is_empty() {
+                    runtime_name
+                } else {
+                    &command
+                });
+                let dir = std::path::Path::new(&req.cwd)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&req.cwd);
+                format!("{name} @ {dir}")
+            });
         let bot = self.bot().await?;
         let id = SessionId::new();
-        req.prompt = req.prompt.filter(|p| !p.trim().is_empty());
-        let thread = self.create_thread(&req, &id).await?;
-        let is_default_acp = runtime.kind() == "acp";
-        let args = if req.command.is_none() && req.args.is_empty() && is_default_acp {
-            self.config.default_agent_args.clone()
-        } else {
-            req.args
-        };
-        let command = req.command.unwrap_or_else(|| {
-            if is_default_acp {
-                self.config.default_agent_command.clone()
-            } else {
-                String::new()
-            }
-        });
-        let hook_endpoint = if req.enable_hooks {
+        let thread = self
+            .create_thread(target, &title, req.prompt.clone(), &id)
+            .await?;
+        let hook_endpoint = if enable_hooks {
             self.config
                 .hook_base_url
                 .as_deref()
@@ -293,16 +401,19 @@ impl SpindleGateway {
             command: command.clone(),
             args,
             cwd: req.cwd.clone(),
-            env: req.env,
-            model: req.model.or_else(|| {
-                if is_default_acp {
-                    self.config.default_model.clone()
-                } else {
-                    None
-                }
-            }),
+            env,
+            model: req
+                .model
+                .or_else(|| preset.and_then(|p| p.model.clone()))
+                .or_else(|| {
+                    if is_default_acp {
+                        self.config.default_model.clone()
+                    } else {
+                        None
+                    }
+                }),
             attach_ref: req.attach_ref.clone(),
-            enable_hooks: req.enable_hooks,
+            enable_hooks,
             hook_endpoint,
         };
         let (tx, rx) = mpsc::unbounded_channel();
@@ -320,7 +431,7 @@ impl SpindleGateway {
         let now = Utc::now();
         let session = SessionRecord {
             id: id.clone(),
-            title: req.title,
+            title,
             runtime_kind: runtime.kind().into(),
             agent_command: if command.is_empty() {
                 req.attach_ref.unwrap_or_else(|| runtime.kind().into())
@@ -347,6 +458,9 @@ impl SpindleGateway {
             turn: None,
             queued: VecDeque::new(),
             approvals: HashMap::new(),
+            hook_approvals: HashMap::new(),
+            pending_questions: HashMap::new(),
+            discard_cancelled_updates: false,
             exited: false,
         }));
         let mut active = live.lock().await;
@@ -376,6 +490,12 @@ impl SpindleGateway {
 
     async fn live(&self, id: &SessionId) -> Option<LiveSession> {
         self.active.read().await.get(id).cloned()
+    }
+
+    async fn require_live(&self, id: &SessionId) -> SpindleResult<LiveSession> {
+        self.live(id)
+            .await
+            .ok_or_else(|| SpindleError::NotFound("Session not found".into()))
     }
 
     async fn require_session(&self, id: &SessionId) -> SpindleResult<SessionRecord> {
@@ -491,7 +611,8 @@ impl SpindleGateway {
             .message(&session, sender, req.text, mentions, id, notify)
             .await?;
         if let Some(active) = active.as_deref_mut() {
-            self.trigger(active, &entry).await?;
+            self.trigger(active, &entry, req.interrupt && req.mention_worker)
+                .await?;
         }
         Ok(entry)
     }
@@ -500,12 +621,18 @@ impl SpindleGateway {
         self: &Arc<Self>,
         active: &mut ActiveSession,
         entry: &ContextEntry,
+        interrupt: bool,
     ) -> SpindleResult<()> {
         if !active.exited
             && active.session.state != SessionState::Closed
             && entry.mentions.iter().any(|m| is_worker(&active.session, m))
         {
-            if active.turn.is_some() {
+            if interrupt && active.turn.is_some() {
+                self.cancel_active_turn(active).await?;
+            }
+            if active.turn.is_some()
+                || (active.discard_cancelled_updates && active.session.runtime_kind == "acp")
+            {
                 active.queued.push_back(entry.text.clone());
             } else {
                 self.start_turn(active, entry.text.clone()).await?;
@@ -572,7 +699,7 @@ impl SpindleGateway {
         };
         self.set_state(session, SessionState::Closed).await?;
         self.active.write().await.remove(&req.session_id);
-        let body = req.summary.as_deref().unwrap_or(crate::copy::text().closed);
+        let body = req.summary.as_deref().unwrap_or(self.messages().closed);
         let note = self
             .im
             .post_status_note(&session.thread, &session.title, body)

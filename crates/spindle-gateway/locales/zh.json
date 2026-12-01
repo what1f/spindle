@@ -1,5 +1,15 @@
 {
   "closed": "会话已关闭",
   "failed": "任务失败",
-  "cancelled": "已取消"
+  "cancelled": "已取消",
+  "approval_title": "请求批准",
+  "allow": "允许",
+  "reject": "拒绝",
+  "question_title": "提问",
+  "expired": "问题已超时",
+  "agent_not_found": "未找到此智能体",
+  "missing_target": "请选择会话目标",
+  "inactive_question": "问题已结束",
+  "invalid_answer": "请检查你的回答",
+  "interaction_closed": "会话已关闭"
 }

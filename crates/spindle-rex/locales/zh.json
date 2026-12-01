@@ -22,10 +22,5 @@
   "approval": "需要批准",
   "missing_approval": "审批请求",
   "failed": "命令执行失败。",
-  "approval_labels": [
-    "允许（Enter）",
-    "允许（y）",
-    "拒绝（Esc）",
-    "拒绝（n）"
-  ]
+  "approval_labels": ["允许", "拒绝"]
 }

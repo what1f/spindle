@@ -9,29 +9,58 @@ pub(crate) fn event(bytes: &[u8], bot: &BotIdentity) -> Option<InboundImEvent> {
     let event = &envelope["event"];
     match field(&envelope["header"], "event_type")? {
         "im.message.receive_v1" => thread_message(event, bot),
-        "card.action.trigger" => approval(event),
+        "card.action.trigger" => card_action(event),
         _ => None,
     }
 }
 
-fn approval(event: &Value) -> Option<InboundImEvent> {
-    let value = &event["action"]["value"];
-    if field(value, "spindle_action")? != "approve" {
-        return None;
+fn card_action(event: &Value) -> Option<InboundImEvent> {
+    let action = &event["action"];
+    let value = &action["value"];
+    let session_id = field(value, "session_id")?.into();
+    let user = &event["operator"];
+    let id = field(user, "open_id")?;
+    let operator = Actor {
+        kind: ActorKind::Human,
+        id: id.into(),
+        name: field(user, "name").unwrap_or(id).into(),
+    };
+    match field(value, "spindle_action")? {
+        "approve" => Some(InboundImEvent::ApprovalAction {
+            platform: ImPlatform::Feishu,
+            session_id,
+            approval_id: field(value, "approval_id")?.into(),
+            option_id: field(value, "option_id")?.into(),
+            operator,
+        }),
+        "answer_question" => {
+            let form = &action["form_value"];
+            let selected_option_ids = if let Some(id) = field(value, "option_id")
+                .or_else(|| field(form, "selected_option"))
+                .or_else(|| field(form, "selected_options"))
+            {
+                vec![id.to_owned()]
+            } else {
+                form["selected_options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            };
+            Some(InboundImEvent::QuestionAnswered {
+                platform: ImPlatform::Feishu,
+                session_id,
+                question_id: field(value, "question_id")?.into(),
+                selected_option_ids,
+                free_text: field(form, "free_text").map(|s| s.trim().to_owned()),
+                cancelled: value["cancelled"].as_bool().unwrap_or(false),
+                operator,
+            })
+        }
+        _ => None,
     }
-    let operator = &event["operator"];
-    let id = field(operator, "open_id")?;
-    Some(InboundImEvent::ApprovalAction {
-        platform: ImPlatform::Feishu,
-        session_id: field(value, "session_id")?.into(),
-        approval_id: field(value, "approval_id")?.into(),
-        option_id: field(value, "option_id")?.into(),
-        operator: Actor {
-            kind: ActorKind::Human,
-            id: id.into(),
-            name: field(operator, "name").unwrap_or(id).into(),
-        },
-    })
 }
 
 fn thread_message(event: &Value, bot: &BotIdentity) -> Option<InboundImEvent> {

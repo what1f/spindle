@@ -3,7 +3,9 @@ use std::time::{Duration, Instant};
 
 use reqwest::{Method, RequestBuilder};
 use serde_json::{Value, json};
-use spindle_core::{BotIdentity, ImPlatform, SessionId, SpindleError, SpindleResult};
+use spindle_core::{
+    BotIdentity, CopyOverrides, ImPlatform, SessionId, SpindleError, SpindleResult,
+};
 use tokio::sync::{Mutex, OnceCell};
 
 use crate::FeishuConfig;
@@ -70,6 +72,10 @@ impl Client {
             token: Mutex::default(),
             identity: OnceCell::new(),
         })
+    }
+
+    pub(crate) fn copy(&self) -> &CopyOverrides {
+        &self.config.copy
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {

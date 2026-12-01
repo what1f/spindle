@@ -8,5 +8,5 @@
   "missing_approval": "This request is no longer pending.",
   "hook_setup": "Could not prepare the session.",
   "failed": "The task failed.",
-  "approval_labels": ["Allow (Enter)", "Allow (y)", "Reject (Esc)", "Reject (n)"]
+  "approval_labels": ["Allow", "Reject"]
 }

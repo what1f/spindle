@@ -9,7 +9,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{SinkExt, StreamExt};
 use prost::Message as Protobuf;
 use serde_json::{Value, json};
-use spindle_core::{BotIdentity, InboundImEvent, SpindleError, SpindleResult};
+use spindle_core::{BotIdentity, CopyOverrides, InboundImEvent, SpindleError, SpindleResult};
 use tokio::{
     net::TcpStream,
     sync::mpsc::UnboundedSender,
@@ -202,6 +202,7 @@ impl Connection {
     async fn listen(
         &mut self,
         bot: &BotIdentity,
+        copy: &CopyOverrides,
         tx: &UnboundedSender<InboundImEvent>,
         recent: &mut VecDeque<String>,
     ) -> SpindleResult<()> {
@@ -271,7 +272,8 @@ impl Connection {
                     }
                     InboundImEvent::ApprovalAction { .. }
                     | InboundImEvent::QuestionAnswered { .. } => {
-                        response["data"] = json!(STANDARD.encode(cardkit::submitted().to_string()));
+                        response["data"] =
+                            json!(STANDARD.encode(cardkit::submitted(copy).to_string()));
                     }
                 }
                 if deliver && tx.send(event).is_err() {
@@ -300,7 +302,7 @@ pub(crate) async fn start(
                 match current {
                     Ok(mut conn) => {
                         let since = Instant::now();
-                        match conn.listen(&bot, &tx, &mut recent).await {
+                        match conn.listen(&bot, client.copy(), &tx, &mut recent).await {
                             Ok(()) => break,
                             Err(e) => tracing::warn!(error = %e, "Feishu connection interrupted"),
                         }

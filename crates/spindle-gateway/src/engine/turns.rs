@@ -1,11 +1,58 @@
 use super::*;
 
 impl SpindleGateway {
+    pub async fn cancel_turn(self: &Arc<Self>, session_id: &SessionId) -> SpindleResult<()> {
+        let live = self.require_live(session_id).await?;
+        let mut active = live.lock().await;
+        self.cancel_active_turn(&mut active).await
+    }
+
+    pub(super) async fn cancel_active_turn(&self, active: &mut ActiveSession) -> SpindleResult<()> {
+        if active.exited {
+            return Err(SpindleError::Conflict(
+                self.messages().interaction_closed.into(),
+            ));
+        }
+        active.handle.cancel_turn().await?;
+        active.queued.clear();
+        let mut result = Ok(());
+        if let Some(turn) = active.turn.take() {
+            active.discard_cancelled_updates = true;
+            result = turn
+                .card
+                .finish(&active.session.title, &turn.markdown, "cancelled")
+                .await;
+        }
+        for approval_id in active.approvals.keys().cloned().collect::<Vec<_>>() {
+            let req = ApproveRequest {
+                approval_id,
+                option_id: String::new(),
+                cancelled: true,
+                resolved_by: None,
+            };
+            result = result.and(self.resolve_pending(active, req, true).await);
+        }
+        active.approvals.clear();
+        active.hook_approvals.clear();
+        result = result.and(self.cancel_questions(active).await);
+        if matches!(
+            active.session.state,
+            SessionState::Working | SessionState::Blocked
+        ) {
+            self.set_state(&mut active.session, SessionState::Idle)
+                .await?;
+        }
+        self.emit(&active.session.id, EventKind::TurnCancelled, json!({}))
+            .await?;
+        result
+    }
+
     pub(super) async fn start_turn(
         self: &Arc<Self>,
         active: &mut ActiveSession,
         prompt: String,
     ) -> SpindleResult<()> {
+        active.discard_cancelled_updates = false;
         let session = &mut active.session;
         self.set_state(session, SessionState::Working).await?;
         let card = match self
@@ -73,6 +120,19 @@ impl SpindleGateway {
         active: &mut ActiveSession,
         event: AgentEvent,
     ) -> SpindleResult<()> {
+        if active.discard_cancelled_updates && !matches!(event, AgentEvent::Exited { .. }) {
+            // ACP accepts the replacement prompt only after it replies to the old one.
+            if active.session.runtime_kind == "acp"
+                && matches!(
+                    event,
+                    AgentEvent::TurnCompleted { .. } | AgentEvent::Error { .. }
+                )
+            {
+                active.discard_cancelled_updates = false;
+                self.start_queued(active).await;
+            }
+            return Ok(());
+        }
         let session = &active.session;
         match event {
             AgentEvent::ThoughtDelta { .. } => {}
@@ -115,14 +175,28 @@ impl SpindleGateway {
                 summary,
                 options,
             } => {
-                self.request_approval(active, approval_id, title, summary, options)
-                    .await?;
+                self.request_approval(
+                    active,
+                    ApprovalCardSpec {
+                        session_id: session.id.clone(),
+                        approval_id,
+                        title,
+                        summary,
+                        details: None,
+                        options,
+                    },
+                    None,
+                )
+                .await?;
             }
             AgentEvent::TurnCompleted {
                 stop_reason,
                 final_text,
             } => {
-                active.approvals.clear();
+                // Hooks have their own request lifecycle and may still be waiting for a click.
+                active
+                    .approvals
+                    .retain(|id, _| active.hook_approvals.contains_key(id));
                 let turn = active.turn.take();
                 let mut text = final_text;
                 if text.is_empty()
@@ -215,7 +289,7 @@ impl SpindleGateway {
 
     pub(super) async fn fail_turn(&self, active: &mut ActiveSession) -> SpindleResult<()> {
         let session = &mut active.session;
-        let message = crate::copy::text().failed;
+        let message = self.messages().failed;
         let display = match active.turn.take() {
             Some(turn) => turn.card.finish(&session.title, message, "failed").await,
             None => match self
@@ -228,6 +302,7 @@ impl SpindleGateway {
             },
         };
         active.approvals.clear();
+        active.hook_approvals.clear();
         self.set_state(session, SessionState::Failed).await?;
         self.emit(
             &session.id,

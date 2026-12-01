@@ -24,19 +24,61 @@ pub fn build_router(gateway: Arc<SpindleGateway>) -> Router {
     Router::new()
         .route("/api/v1/health", get(health))
         .route("/mcp", post(mcp_endpoint))
+        .route("/api/v1/agents", get(agents))
         .route("/api/v1/sessions", post(spawn).get(sessions))
         .route("/api/v1/sessions/{id}", get(session))
         .route("/api/v1/sessions/{id}/post", post(post_message))
+        .route("/api/v1/sessions/{id}/cancel", post(cancel))
+        .route("/api/v1/sessions/{id}/ask", post(ask_user))
+        .route("/api/v1/sessions/{id}/answer", post(answer_question))
         .route("/api/v1/sessions/{id}/approve", post(approve))
         .route("/api/v1/sessions/{id}/context", get(context))
         .route("/api/v1/sessions/{id}/close", post(close))
         .route("/api/v1/internal/hooks/{id}", post(ingest_hook))
+        .route("/api/v1/internal/hooks/{id}/interact", post(interact))
         .route("/api/v1/events", get(events))
         .with_state(gateway)
 }
 
 async fn health(State(gateway): Gateway) -> Json<Value> {
     Json(json!({"ok":true,"service":"spindle","runtimes":gateway.runtime_kinds()}))
+}
+
+async fn agents(State(gateway): Gateway) -> Json<Value> {
+    Json(gateway.list_agents())
+}
+
+async fn cancel(State(gateway): Gateway, Path(id): Path<SessionId>) -> ApiResult<Json<()>> {
+    gateway.cancel_turn(&id).await?;
+    Ok(Json(()))
+}
+
+async fn ask_user(
+    State(gateway): Gateway,
+    Path(id): Path<SessionId>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<QuestionAnswer>> {
+    Ok(Json(gateway.ask_user(scoped(id, body)?).await?))
+}
+
+async fn answer_question(
+    State(gateway): Gateway,
+    Path(id): Path<SessionId>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<QuestionAnswer>> {
+    Ok(Json(
+        gateway
+            .answer_question(&id, scoped(id.clone(), body)?)
+            .await?,
+    ))
+}
+
+async fn interact(
+    State(gateway): Gateway,
+    Path(id): Path<SessionId>,
+    Json(req): Json<RuntimeInteractRequest>,
+) -> ApiResult<Json<RuntimeInteractResponse>> {
+    Ok(Json(gateway.handle_hook_interact(&id, req).await?))
 }
 
 async fn ingest_hook(

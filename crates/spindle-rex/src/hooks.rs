@@ -38,6 +38,10 @@ impl HookDir {
         let dir = Self(path);
         spec.env
             .insert("SPINDLE_SESSION_ID".into(), spec.session_id.to_string());
+        spec.env.insert(
+            "SPINDLE_HOOK_INTERACT_URL".into(),
+            format!("{}/interact", endpoint.trim_end_matches('/')),
+        );
         spec.env.insert("SPINDLE_HOOK_URL".into(), endpoint.clone());
 
         let flags = &spec.args[..spec

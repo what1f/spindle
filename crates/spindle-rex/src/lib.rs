@@ -11,9 +11,14 @@ use hooks::HookDir;
 use serde_json::{Value, json};
 use spindle_core::{
     AgentEvent, AgentRuntime, AgentSessionHandle, ApprovalDecision, ApprovalId, RuntimeHookEvent,
-    SpawnAgentSpec, SpindleError, SpindleResult, terminal::truncate_tail,
+    SpawnAgentSpec, SpindleError, SpindleResult,
+    terminal::{strip_ansi, truncate_tail},
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use tokio::{
     io::{AsyncBufReadExt, BufReader, Lines},
     process::{Child, ChildStdout},
@@ -85,6 +90,7 @@ impl AgentRuntime for RexRuntime {
         mut spec: SpawnAgentSpec,
         tx: UnboundedSender<AgentEvent>,
     ) -> SpindleResult<Box<dyn AgentSessionHandle>> {
+        let started_at = SystemTime::now();
         if spec.attach_ref.is_none()
             && spec
                 .env
@@ -113,6 +119,9 @@ impl AgentRuntime for RexRuntime {
         };
         let session = Arc::new(Session {
             block,
+            command: spec.command,
+            cwd: spec.cwd,
+            started_at,
             state: Mutex::new(Turn::default()),
             tx,
         });
@@ -133,6 +142,9 @@ impl AgentRuntime for RexRuntime {
 
 struct Session {
     block: Block,
+    command: String,
+    cwd: String,
+    started_at: SystemTime,
     state: Mutex<Turn>,
     tx: UnboundedSender<AgentEvent>,
 }
@@ -172,6 +184,20 @@ enum RexEvent {
 }
 
 impl Session {
+    async fn discover_transcript(&self, since: SystemTime) -> Option<PathBuf> {
+        if self.command.is_empty() {
+            return None;
+        }
+        let command = self.command.clone();
+        let cwd = self.cwd.clone();
+        tokio::task::spawn_blocking(move || {
+            spindle_core::transcript::discover_latest_transcript(&command, &cwd, since)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     async fn next_event(&self, lines: &mut Lines<BufReader<ChildStdout>>) -> Option<RexEvent> {
         while let Ok(Some(line)) = lines.next_line().await {
             let Ok(envelope) = serde_json::from_str::<Value>(&line) else {
@@ -250,7 +276,7 @@ impl Session {
             Some("working") => {
                 if !state.active {
                     state
-                        .begin(self.block.capture().await.unwrap_or_default())
+                        .begin(self, self.block.capture().await.unwrap_or_default())
                         .await;
                 } else if state.baseline.is_empty() {
                     state.baseline = self.block.capture().await.unwrap_or_default();
@@ -262,7 +288,7 @@ impl Session {
                     // A hook can announce the same approval before the OSC report.
                     let pending = state.approval.take();
                     state
-                        .begin(self.block.capture().await.unwrap_or_default())
+                        .begin(self, self.block.capture().await.unwrap_or_default())
                         .await;
                     state.approval = pending;
                 }
@@ -274,7 +300,7 @@ impl Session {
             Some("done" | "idle")
                 if !snapshot && state.active && (record["state"] == "done" || state.working) =>
             {
-                state.complete(&self.block, &self.tx, None).await;
+                state.complete(self, None).await;
             }
             Some("error") if !snapshot || state.active => {
                 let detail = self.status_detail(record).await;
@@ -292,15 +318,15 @@ impl Session {
     }
 
     async fn status_detail(&self, record: &Value) -> String {
+        if let Some(msg) = record["msg"]
+            .as_str()
+            .map(str::trim)
+            .filter(|msg| !msg.is_empty())
+        {
+            return truncate_tail(msg, 800);
+        }
         let screen = self.block.capture().await.unwrap_or_default();
-        [
-            record["msg"].as_str().unwrap_or_default().trim(),
-            &truncate_tail(screen.trim(), 1200),
-        ]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+        truncate_tail(screen.trim(), 800)
     }
 
     async fn watch_screen(self: Arc<Self>, seq: u64) {
@@ -331,7 +357,7 @@ impl Session {
                         last = screen;
                         since = Instant::now();
                     } else if since.elapsed() >= Duration::from_millis(1500) {
-                        state.complete(&self.block, &self.tx, Some(screen)).await;
+                        state.complete(&self, Some(screen)).await;
                         return;
                     }
                 }
@@ -346,6 +372,15 @@ impl Session {
     }
 }
 
+fn yes_no_prompt(screen: &str) -> bool {
+    let screen = strip_ansi(screen);
+    let Some(line) = screen.lines().rev().find(|line| !line.trim().is_empty()) else {
+        return false;
+    };
+    let prompt = line.to_ascii_lowercase().replace([' ', '\t'], "");
+    prompt.contains("(y/n)") || prompt.contains("[y/n]")
+}
+
 #[async_trait]
 impl AgentSessionHandle for RexSessionHandle {
     async fn prompt(&self, text: &str) -> SpindleResult<()> {
@@ -355,7 +390,7 @@ impl AgentSessionHandle for RexSessionHandle {
         let block = &self.session.block;
         let baseline = block.capture().await?;
         resources.stop_watcher();
-        state.begin(baseline).await;
+        state.begin(&self.session, baseline).await;
         let result = async {
             block.send(text).await?;
             sleep(Duration::from_millis(150)).await;
@@ -381,13 +416,21 @@ impl AgentSessionHandle for RexSessionHandle {
             return Err(SpindleError::NotFound(copy().missing_approval.into()));
         }
         let block = &self.session.block;
-        if decision.cancelled || decision.option_id == "reject_esc" {
+        let action = if decision.cancelled {
+            "reject_esc"
+        } else {
+            &decision.option_id
+        };
+        let yes_no = matches!(action, "allow" | "reject")
+            && (state.approval_yes_no || yes_no_prompt(&block.capture().await.unwrap_or_default()));
+        if action == "reject_esc" || (action == "reject" && !yes_no) {
             block.key("esc").await?;
         } else {
-            let text = match decision.option_id.as_str() {
-                "reject_no" => Some("n"),
+            let text = match action {
+                "reject_no" | "reject" => Some("n"),
+                "allow" if yes_no => Some("y"),
                 "allow_yes" => Some("y"),
-                "allow_enter" => None,
+                "allow_enter" | "allow" => None,
                 other => Some(other),
             };
             if let Some(text) = text {

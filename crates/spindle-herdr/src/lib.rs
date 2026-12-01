@@ -12,11 +12,15 @@ use spindle_core::{
     AgentEvent, AgentRuntime, AgentSessionHandle, ApprovalDecision, ApprovalId, RuntimeHookEvent,
     SpawnAgentSpec, SpindleError, SpindleResult,
     terminal::{
-        default_terminal_approval_options, extract_latest_assistant_from_jsonl,
-        extract_screen_delta, strip_ansi, truncate_tail,
+        default_terminal_approval_options, extract_screen_delta, strip_ansi, truncate_tail,
     },
+    transcript::{discover_latest_transcript, read_latest_assistant_from_file},
 };
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use tokio::{
     sync::{Mutex, mpsc, watch},
     task::JoinHandle,
@@ -65,6 +69,7 @@ impl AgentRuntime for HerdrRuntime {
         mut spec: SpawnAgentSpec,
         event_tx: mpsc::UnboundedSender<AgentEvent>,
     ) -> SpindleResult<Box<dyn AgentSessionHandle>> {
+        let started_at = SystemTime::now();
         let owned = spec.attach_ref.is_none();
         if owned && spec.command.trim().is_empty() {
             return Err(SpindleError::InvalidInput(messages().no_command.into()));
@@ -97,6 +102,9 @@ impl AgentRuntime for HerdrRuntime {
         let (watch_turn, rx) = watch::channel(None);
         let session = Arc::new(Session {
             cli: self.clone(),
+            command: spec.command,
+            cwd: spec.cwd,
+            started_at,
             address,
             name: snapshot.name.take(),
             owned,
@@ -139,6 +147,9 @@ impl Drop for Resources {
 
 struct Session {
     cli: HerdrRuntime,
+    command: String,
+    cwd: String,
+    started_at: SystemTime,
     address: String,
     name: Option<String>,
     owned: bool,
@@ -158,9 +169,17 @@ struct State {
     turn_seq: u64,
     baseline_screen: String,
     pending_approval: Option<ApprovalId>,
+    approval_yes_no: bool,
     transcript_path: Option<PathBuf>,
-    previous_assistant: Option<String>,
+    turn_started_at: Option<SystemTime>,
+    previous: TranscriptBaseline,
     hook_assistant_text: Option<String>,
+}
+
+#[derive(Default)]
+struct TranscriptBaseline {
+    path: Option<PathBuf>,
+    assistant: Option<String>,
 }
 
 impl State {
@@ -172,13 +191,15 @@ impl State {
         }
     }
 
-    async fn latest_assistant(&self) -> Option<String> {
-        let path = self.transcript_path.as_ref()?;
-        extract_latest_assistant_from_jsonl(&tokio::fs::read_to_string(path).await.ok()?)
-    }
-
-    fn begin(&mut self, baseline: String, previous: Option<String>, saw_working: bool) {
-        self.previous_assistant = previous;
+    fn begin(
+        &mut self,
+        baseline: String,
+        previous: TranscriptBaseline,
+        started_at: SystemTime,
+        saw_working: bool,
+    ) {
+        self.previous = previous;
+        self.turn_started_at = Some(started_at);
         self.baseline_screen = baseline;
         self.hook_assistant_text = None;
         self.saw_working = saw_working;
@@ -188,12 +209,53 @@ impl State {
 }
 
 impl Session {
+    async fn discover_transcript(&self, since: SystemTime) -> Option<PathBuf> {
+        if self.command.is_empty() {
+            return None;
+        }
+        let command = self.command.clone();
+        let cwd = self.cwd.clone();
+        tokio::task::spawn_blocking(move || discover_latest_transcript(&command, &cwd, since))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn transcript_baseline(&self, state: &State) -> TranscriptBaseline {
+        let path = match &state.transcript_path {
+            Some(path) => Some(path.clone()),
+            None => self.discover_transcript(SystemTime::UNIX_EPOCH).await,
+        };
+        let assistant = match &path {
+            Some(path) => read_latest_assistant_from_file(path).await,
+            None => None,
+        };
+        TranscriptBaseline { path, assistant }
+    }
+
+    async fn transcript_reply(&self, state: &mut State) -> Option<String> {
+        let path = match &state.transcript_path {
+            Some(path) => path.clone(),
+            None => {
+                self.discover_transcript(state.turn_started_at.unwrap_or(self.started_at))
+                    .await?
+            }
+        };
+        let text = read_latest_assistant_from_file(&path).await?;
+        if state.previous.assistant.as_ref() == Some(&text) {
+            return None;
+        }
+        state.transcript_path = Some(path);
+        Some(text)
+    }
+
     fn emit(&self, event: AgentEvent) {
         let _ = self.event_tx.send(event);
     }
 
     fn end(&self, state: &mut State) {
         state.turn_active = false;
+        state.turn_started_at = None;
         state.pending_approval = None;
         state.saw_working = false;
         self.watch_turn.send_replace(None);
@@ -208,11 +270,7 @@ impl Session {
     async fn finish(&self, state: &mut State, screen: Option<String>) {
         let final_text = if let Some(text) = state.hook_assistant_text.take() {
             Ok(text)
-        } else if let Some(text) = state
-            .latest_assistant()
-            .await
-            .filter(|t| Some(t) != state.previous_assistant.as_ref())
-        {
+        } else if let Some(text) = self.transcript_reply(state).await {
             Ok(text)
         } else {
             let current = match screen {
@@ -240,6 +298,7 @@ impl Session {
         self.watch_turn.send_replace(None);
         let approval_id = ApprovalId::new();
         state.pending_approval = Some(approval_id.clone());
+        state.approval_yes_no = yes_no_prompt(&summary) || yes_no_prompt(&title);
         let mut options = default_terminal_approval_options();
         for (option, label) in options.iter_mut().zip(messages().approval_labels) {
             option.label = label.into();
@@ -264,23 +323,26 @@ impl Session {
             "working" => {
                 if !state.turn_active {
                     let screen = self.cli.read(&self.address, 120).await.unwrap_or_default();
-                    let previous = state.latest_assistant().await;
-                    state.begin(screen, previous, true);
+                    let started_at = SystemTime::now();
+                    let previous = self.transcript_baseline(state).await;
+                    state.begin(screen, previous, started_at, true);
                 }
                 state.saw_working = true;
                 state.pending_approval = None;
             }
             "blocked" => {
-                state.turn_active = true;
-                let screen = self.cli.read(&self.address, 40).await.unwrap_or_default();
-                let tail = truncate_tail(strip_ansi(&screen).trim(), 1600);
-                let msg = status.msg.unwrap_or_default();
-                let summary = if msg.trim().is_empty() || tail.contains(msg.trim()) {
-                    tail
-                } else if tail.is_empty() {
-                    msg
-                } else {
-                    format!("{msg}\n{tail}")
+                if !state.turn_active {
+                    let started_at = SystemTime::now();
+                    let screen = self.cli.read(&self.address, 120).await.unwrap_or_default();
+                    let previous = self.transcript_baseline(state).await;
+                    state.begin(screen, previous, started_at, false);
+                }
+                let summary = match status.msg.filter(|msg| !msg.trim().is_empty()) {
+                    Some(msg) => truncate_tail(msg.trim(), 800),
+                    None => {
+                        let screen = self.cli.read(&self.address, 40).await.unwrap_or_default();
+                        truncate_tail(strip_ansi(&screen).trim(), 800)
+                    }
                 };
                 self.approval(state, status.title.unwrap_or_default(), summary);
             }
@@ -442,6 +504,15 @@ fn screen_delta(baseline: &str, current: &str) -> String {
     extract_screen_delta(&baseline, &current, 6000)
 }
 
+fn yes_no_prompt(screen: &str) -> bool {
+    let screen = strip_ansi(screen);
+    let Some(line) = screen.lines().rev().find(|line| !line.trim().is_empty()) else {
+        return false;
+    };
+    let prompt = line.to_ascii_lowercase().replace([' ', '\t'], "");
+    prompt.contains("(y/n)") || prompt.contains("[y/n]")
+}
+
 #[async_trait]
 impl AgentSessionHandle for HerdrSessionHandle {
     async fn prompt(&self, text: &str) -> SpindleResult<()> {
@@ -449,12 +520,13 @@ impl AgentSessionHandle for HerdrSessionHandle {
         let mut state = session.state.lock().await;
         state.ensure_live()?;
         let screen = session.cli.read(&session.address, 120).await?;
-        let previous = state.latest_assistant().await;
+        let started_at = SystemTime::now();
+        let previous = session.transcript_baseline(&state).await;
         let force = state.pending_approval.is_some();
         // Hold the lock through delivery so an immediate status cannot overtake the baseline.
         session.cli.send(&session.address, text, force).await?;
         let saw_working = force && state.saw_working;
-        state.begin(screen, previous, saw_working);
+        state.begin(screen, previous, started_at, saw_working);
         state.pending_approval = None;
         session.arm_watcher(&state);
         Ok(())
@@ -475,11 +547,22 @@ impl AgentSessionHandle for HerdrSessionHandle {
         } else {
             &decision.option_id
         };
+        let yes_no = matches!(action, "allow" | "reject")
+            && (state.approval_yes_no
+                || yes_no_prompt(
+                    &session
+                        .cli
+                        .read(&session.address, 40)
+                        .await
+                        .unwrap_or_default(),
+                ));
         let keys: Option<&[&str]> = match action {
-            "reject_esc" => Some(&["esc"]),
+            "reject" if yes_no => Some(&["n", "enter"]),
+            "allow" if yes_no => Some(&["y", "enter"]),
+            "reject_esc" | "reject" => Some(&["esc"]),
             "reject_no" => Some(&["n", "enter"]),
             "allow_yes" => Some(&["y", "enter"]),
-            "allow_enter" => Some(&["enter"]),
+            "allow_enter" | "allow" => Some(&["enter"]),
             _ => None,
         };
         match keys {
@@ -529,13 +612,29 @@ impl AgentSessionHandle for HerdrSessionHandle {
         state.ensure_live()?;
         match event {
             RuntimeHookEvent::SessionBound {
-                transcript_path, ..
+                transcript_path: Some(path),
+                ..
             } => {
-                let path = transcript_path.map(PathBuf::from);
-                if path != state.transcript_path {
-                    state.transcript_path = path;
-                    state.previous_assistant = state.latest_assistant().await;
+                let path = PathBuf::from(path);
+                if state.turn_active
+                    && state.previous.path.as_ref() != Some(&path)
+                    && state.transcript_path.as_ref() != Some(&path)
+                {
+                    let created = tokio::fs::metadata(&path)
+                        .await
+                        .ok()
+                        .and_then(|m| m.created().ok());
+                    state.previous.assistant = if created
+                        .zip(state.turn_started_at)
+                        .is_some_and(|(created, start)| created >= start)
+                    {
+                        None
+                    } else {
+                        read_latest_assistant_from_file(&path).await
+                    };
+                    state.previous.path = Some(path.clone());
                 }
+                state.transcript_path = Some(path);
             }
             RuntimeHookEvent::ToolCall {
                 tool_call_id,

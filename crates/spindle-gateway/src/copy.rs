@@ -1,4 +1,4 @@
-//! Gateway-authored IM copy follows the daemon's message locale.
+//! Gateway-authored IM copy follows the configured locale or daemon locale.
 use std::sync::LazyLock;
 
 #[derive(serde::Deserialize)]
@@ -6,20 +6,34 @@ pub(crate) struct Messages {
     pub closed: &'static str,
     pub failed: &'static str,
     pub cancelled: &'static str,
+    pub approval_title: &'static str,
+    pub allow: &'static str,
+    pub reject: &'static str,
+    pub question_title: &'static str,
+    pub expired: &'static str,
+    pub agent_not_found: &'static str,
+    pub missing_target: &'static str,
+    pub inactive_question: &'static str,
+    pub invalid_answer: &'static str,
+    pub interaction_closed: &'static str,
 }
 
-pub(crate) fn text() -> &'static Messages {
-    static MESSAGES: LazyLock<Messages> = LazyLock::new(|| {
-        let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+pub(crate) fn text(locale: Option<&str>) -> &'static Messages {
+    static DEFAULT: LazyLock<String> = LazyLock::new(|| {
+        ["LC_ALL", "LC_MESSAGES", "LANG"]
             .iter()
             .find_map(|key| std::env::var(key).ok().filter(|v| !v.is_empty()))
-            .unwrap_or_default();
-        let catalog = if locale.split(['_', '-', '.']).next() == Some("zh") {
-            include_str!("../locales/zh.json")
-        } else {
-            include_str!("../locales/en.json")
-        };
-        serde_json::from_str(catalog).expect("valid bundled message catalog")
+            .unwrap_or_default()
     });
-    &MESSAGES
+    static EN: LazyLock<Messages> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("../locales/en.json")).expect("valid English catalog")
+    });
+    static ZH: LazyLock<Messages> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("../locales/zh.json")).expect("valid Chinese catalog")
+    });
+    if locale.unwrap_or(&DEFAULT).split(['_', '-', '.']).next() == Some("zh") {
+        &ZH
+    } else {
+        &EN
+    }
 }

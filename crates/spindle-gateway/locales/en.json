@@ -1,5 +1,15 @@
 {
   "closed": "Session closed",
   "failed": "Task failed",
-  "cancelled": "Cancelled"
+  "cancelled": "Cancelled",
+  "approval_title": "Approval requested",
+  "allow": "Allow",
+  "reject": "Reject",
+  "question_title": "Question",
+  "expired": "Question timed out",
+  "agent_not_found": "Agent not found",
+  "missing_target": "Choose a destination",
+  "inactive_question": "This question is closed",
+  "invalid_answer": "Check your answer",
+  "interaction_closed": "Session closed"
 }
