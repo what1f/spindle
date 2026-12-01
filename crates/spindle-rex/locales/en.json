@@ -1,0 +1,31 @@
+{
+  "start": "Could not start Rex.",
+  "protocol": "Unexpected reply from Rex.",
+  "find_session": "Could not find the session.",
+  "create_session": "Could not create the session.",
+  "follow": "Could not follow terminal activity.",
+  "open": "Could not open the terminal.",
+  "empty_window": "Rex returned an empty window.",
+  "find_block": "Could not find the terminal.",
+  "status": "Could not read terminal status.",
+  "capture": "Could not read terminal output.",
+  "send": "Could not send text.",
+  "key": "Could not send the key.",
+  "close": "Could not close the terminal.",
+  "no_command": "Choose a command to run.",
+  "invalid_env": "Invalid environment variable name.",
+  "invalid_reference": "Invalid terminal reference.",
+  "invalid_session": "Invalid session name.",
+  "hook_setup": "Could not prepare session hooks.",
+  "ended": "The terminal session has ended.",
+  "disconnected": "Lost connection to the terminal.",
+  "approval": "Approval requested",
+  "missing_approval": "Approval request",
+  "failed": "The command failed.",
+  "approval_labels": [
+    "Allow (Enter)",
+    "Allow (y)",
+    "Reject (Esc)",
+    "Reject (n)"
+  ]
+}

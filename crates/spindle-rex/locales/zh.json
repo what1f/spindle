@@ -1,0 +1,31 @@
+{
+  "start": "无法启动 Rex。",
+  "protocol": "Rex 返回了无法识别的结果。",
+  "find_session": "找不到会话。",
+  "create_session": "无法创建会话。",
+  "follow": "无法接收终端更新。",
+  "open": "无法打开终端。",
+  "empty_window": "Rex 打开的窗口为空。",
+  "find_block": "找不到终端。",
+  "status": "无法读取终端状态。",
+  "capture": "无法读取终端输出。",
+  "send": "无法发送文本。",
+  "key": "无法发送按键。",
+  "close": "无法关闭终端。",
+  "no_command": "请选择要运行的命令。",
+  "invalid_env": "环境变量名无效。",
+  "invalid_reference": "终端引用无效。",
+  "invalid_session": "会话名称无效。",
+  "hook_setup": "无法准备会话扩展。",
+  "ended": "终端会话已结束。",
+  "disconnected": "终端连接已断开。",
+  "approval": "需要批准",
+  "missing_approval": "审批请求",
+  "failed": "命令执行失败。",
+  "approval_labels": [
+    "允许（Enter）",
+    "允许（y）",
+    "拒绝（Esc）",
+    "拒绝（n）"
+  ]
+}
