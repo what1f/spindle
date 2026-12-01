@@ -46,9 +46,13 @@ fn discover_claude(home: &Path, cwd: &str, cutoff: SystemTime) -> Option<PathBuf
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".claude"))
         .join("projects");
-    let encoded = encode_claude_cwd(cwd);
-    let dir = base.join(encoded);
-    newest_jsonl_in_dir(&dir, cutoff)
+    for candidate in cwd_variants(cwd) {
+        if let Some(found) = newest_jsonl_in_dir(&base.join(encode_claude_cwd(&candidate)), cutoff)
+        {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn discover_pi(home: &Path, cwd: &str, cutoff: SystemTime) -> Option<PathBuf> {
@@ -56,14 +60,16 @@ fn discover_pi(home: &Path, cwd: &str, cutoff: SystemTime) -> Option<PathBuf> {
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".pi").join("agent"))
         .join("sessions");
-    let encoded = encode_pi_cwd(cwd);
-    let direct = base.join(&encoded);
-    if let Some(found) = newest_jsonl_in_dir(&direct, cutoff) {
-        return Some(found);
+    for candidate in cwd_variants(cwd) {
+        if let Some(found) = newest_jsonl_in_dir(&base.join(encode_pi_cwd(&candidate)), cutoff) {
+            return Some(found);
+        }
+        if let Some(found) = newest_jsonl_in_dir(&base.join(encode_claude_cwd(&candidate)), cutoff)
+        {
+            return Some(found);
+        }
     }
-    // Fallback: match directory suffix if cwd was resolved via symlink.
-    let alt = encode_claude_cwd(cwd);
-    newest_jsonl_in_dir(&base.join(alt), cutoff)
+    None
 }
 
 fn discover_codex(home: &Path, cwd: &str, cutoff: SystemTime) -> Option<PathBuf> {
@@ -74,7 +80,7 @@ fn discover_codex(home: &Path, cwd: &str, cutoff: SystemTime) -> Option<PathBuf>
     if !base.is_dir() {
         return None;
     }
-    let normalized_cwd = normalize_path(cwd);
+    let variants = cwd_variants(cwd);
     let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
     collect_recent_jsonl(&base, cutoff, 4, &mut candidates);
     candidates.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
@@ -83,10 +89,10 @@ fn discover_codex(home: &Path, cwd: &str, cutoff: SystemTime) -> Option<PathBuf>
         .into_iter()
         .take(24)
         .map(|(_, path)| path)
-        .find(|path| codex_session_matches_cwd(path, &normalized_cwd))
+        .find(|path| codex_session_matches_cwd(path, &variants))
 }
 
-fn codex_session_matches_cwd(path: &Path, normalized_cwd: &str) -> bool {
+fn codex_session_matches_cwd(path: &Path, variants: &[String]) -> bool {
     let Ok(file) = File::open(path) else {
         return false;
     };
@@ -97,10 +103,24 @@ fn codex_session_matches_cwd(path: &Path, normalized_cwd: &str) -> bool {
         };
         let found_cwd = v["payload"]["cwd"].as_str().or_else(|| v["cwd"].as_str());
         if let Some(c) = found_cwd {
-            return normalize_path(c) == normalized_cwd;
+            let norm = normalize_path(c);
+            return variants.iter().any(|v| v == &norm);
         }
     }
     false
+}
+
+fn cwd_variants(cwd: &str) -> Vec<String> {
+    let mut out = vec![normalize_path(cwd)];
+    if let Ok(canon) = fs::canonicalize(cwd)
+        && let Some(s) = canon.to_str()
+    {
+        let norm = normalize_path(s);
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    out
 }
 
 fn newest_jsonl_in_dir(dir: &Path, cutoff: SystemTime) -> Option<PathBuf> {

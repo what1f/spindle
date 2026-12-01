@@ -1,14 +1,22 @@
 use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use spindle_core::{AgentPreset, CopyOverrides, ImPluginConfig, ThreadTarget};
 use spindle_gateway::GatewayConfig;
 use spindle_im_feishu::FeishuConfig;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+
+#[derive(Clone)]
+pub enum ImBackendConfig {
+    Feishu(Box<FeishuConfig>),
+    Plugin(ImPluginConfig),
+}
 
 #[derive(Clone)]
 pub struct DaemonConfig {
     pub listen: String,
     pub db_path: PathBuf,
-    pub feishu: FeishuConfig,
+    pub im: ImBackendConfig,
     pub gateway: GatewayConfig,
     pub default_runtime: String,
     pub hc_bin: String,
@@ -17,12 +25,66 @@ pub struct DaemonConfig {
     pub rex_session: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct FileConfig {
+    #[serde(default)]
+    default_agent: Option<String>,
+    #[serde(default)]
+    default_runtime: Option<String>,
+    #[serde(default)]
+    im: ImSection,
+    #[serde(default)]
+    copy: CopyOverrides,
+    #[serde(default)]
+    herdr: HerdrSection,
+    #[serde(default)]
+    rex: RexSection,
+    #[serde(default)]
+    agents: BTreeMap<String, AgentPreset>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ImSection {
+    #[serde(default)]
+    default_owner_open_id: Option<String>,
+    #[serde(default)]
+    default_chat_id: Option<String>,
+    #[serde(default)]
+    collaborator_open_ids: Vec<String>,
+    #[serde(default)]
+    p2p_chat_id: Option<String>,
+    #[serde(default)]
+    locale: Option<String>,
+    #[serde(default)]
+    plugin: Option<ImPluginConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct HerdrSection {
+    #[serde(default)]
+    bin: Option<String>,
+    #[serde(default)]
+    session: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RexSection {
+    #[serde(default)]
+    bin: Option<String>,
+    #[serde(default)]
+    session: Option<String>,
+}
+
 pub fn default_config_dir() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".config")
         .join("spindle")
+}
+
+pub fn default_config_file() -> PathBuf {
+    default_config_dir().join("config.toml")
 }
 
 pub fn default_env_file() -> PathBuf {
@@ -54,6 +116,16 @@ pub fn load_env_file(path: &Path) -> Result<HashMap<String, String>> {
     Ok(map)
 }
 
+fn load_toml_config(path: &Path) -> Result<FileConfig> {
+    if !path.exists() {
+        return Ok(FileConfig::default());
+    }
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read config file {}", path.display()))?;
+    toml::from_str(&content)
+        .with_context(|| format!("failed to parse TOML config {}", path.display()))
+}
+
 fn resolve(file_env: &HashMap<String, String>, key: &str) -> Option<String> {
     std::env::var(key)
         .ok()
@@ -64,19 +136,31 @@ fn resolve(file_env: &HashMap<String, String>, key: &str) -> Option<String> {
 pub fn load_daemon_config(
     listen: String,
     db_override: Option<PathBuf>,
+    config_file: Option<PathBuf>,
     env_file: Option<PathBuf>,
 ) -> Result<DaemonConfig> {
+    let cfg_path = config_file.unwrap_or_else(default_config_file);
+    let mut file_cfg = load_toml_config(&cfg_path)?;
     let env_path = env_file.unwrap_or_else(default_env_file);
     let file_env = load_env_file(&env_path)?;
 
-    let app_id = resolve(&file_env, "SPINDLE_WORKER_APP_ID")
-        .ok_or_else(|| anyhow::anyhow!("SPINDLE_WORKER_APP_ID is required"))?;
-    let app_secret = resolve(&file_env, "SPINDLE_WORKER_APP_SECRET")
-        .ok_or_else(|| anyhow::anyhow!("SPINDLE_WORKER_APP_SECRET is required"))?;
-    let mut feishu = FeishuConfig::new(app_id, app_secret);
-    if let Some(base_url) = resolve(&file_env, "SPINDLE_FEISHU_BASE_URL") {
-        feishu.base_url = base_url;
+    if file_cfg.copy.locale.is_none() {
+        file_cfg.copy.locale = file_cfg.im.locale.clone();
     }
+
+    let im = if let Some(plugin) = file_cfg.im.plugin {
+        ImBackendConfig::Plugin(plugin)
+    } else {
+        let app_id = resolve(&file_env, "SPINDLE_WORKER_APP_ID")
+            .ok_or_else(|| anyhow::anyhow!("SPINDLE_WORKER_APP_ID is required"))?;
+        let app_secret = resolve(&file_env, "SPINDLE_WORKER_APP_SECRET")
+            .ok_or_else(|| anyhow::anyhow!("SPINDLE_WORKER_APP_SECRET is required"))?;
+        let mut feishu = FeishuConfig::new(app_id, app_secret).with_copy(file_cfg.copy.clone());
+        if let Some(base_url) = resolve(&file_env, "SPINDLE_FEISHU_BASE_URL") {
+            feishu.base_url = base_url;
+        }
+        ImBackendConfig::Feishu(Box::new(feishu))
+    };
 
     let db_path = db_override
         .or_else(|| resolve(&file_env, "SPINDLE_DB_PATH").map(PathBuf::from))
@@ -88,7 +172,28 @@ pub fn load_daemon_config(
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
 
-    let mut gateway = GatewayConfig::default();
+    let default_target = if let Some(chat_id) = file_cfg.im.default_chat_id {
+        Some(ThreadTarget::Group { chat_id })
+    } else {
+        file_cfg
+            .im
+            .default_owner_open_id
+            .or_else(|| resolve(&file_env, "SPINDLE_WORKER_OWNER_OPEN_ID"))
+            .map(|owner_open_id| ThreadTarget::DirectUser {
+                owner_open_id,
+                collaborator_open_ids: file_cfg.im.collaborator_open_ids.clone(),
+                p2p_chat_id: file_cfg.im.p2p_chat_id.clone(),
+            })
+    };
+
+    let mut gateway = GatewayConfig {
+        agents: file_cfg.agents,
+        default_agent: file_cfg.default_agent,
+        default_target,
+        copy: file_cfg.copy,
+        ..GatewayConfig::default()
+    };
+
     if let Some(cmd) = resolve(&file_env, "SPINDLE_DEFAULT_AGENT_CMD") {
         gateway.default_agent_command = cmd;
     }
@@ -115,19 +220,25 @@ pub fn load_daemon_config(
     }
     gateway.hook_base_url = Some(format!("http://{listen}"));
 
-    let default_runtime =
-        resolve(&file_env, "SPINDLE_DEFAULT_RUNTIME").unwrap_or_else(|| "acp".into());
-    let hc_bin = resolve(&file_env, "SPINDLE_HC_BIN").unwrap_or_else(|| "hc".into());
-    let hc_session = resolve(&file_env, "SPINDLE_HC_SESSION");
-    let rex_bin = resolve(&file_env, "SPINDLE_REX_BIN").unwrap_or_else(|| "rex".into());
+    let default_runtime = resolve(&file_env, "SPINDLE_DEFAULT_RUNTIME")
+        .or(file_cfg.default_runtime)
+        .unwrap_or_else(|| "acp".into());
+    let hc_bin = resolve(&file_env, "SPINDLE_HC_BIN")
+        .or(file_cfg.herdr.bin)
+        .unwrap_or_else(|| "hc".into());
+    let hc_session = resolve(&file_env, "SPINDLE_HC_SESSION").or(file_cfg.herdr.session);
+    let rex_bin = resolve(&file_env, "SPINDLE_REX_BIN")
+        .or(file_cfg.rex.bin)
+        .unwrap_or_else(|| "rex".into());
     let rex_session = resolve(&file_env, "SPINDLE_REX_SESSION")
+        .or(file_cfg.rex.session)
         .or_else(|| std::env::var("REX_SESSION").ok().filter(|v| !v.is_empty()))
         .unwrap_or_else(|| "spindle".into());
 
     Ok(DaemonConfig {
         listen,
         db_path,
-        feishu,
+        im,
         gateway,
         default_runtime,
         hc_bin,

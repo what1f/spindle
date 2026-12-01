@@ -2,13 +2,14 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use spindle_acp::AcpRuntime;
 use spindle_core::{
-    Actor, ActorKind, ApprovalCardSpec, BotIdentity, CreateThreadRequest, EventKind, ImPlatform,
-    ImTransport, InboundImEvent, Mention, OutboundMessage, SessionId, SpindleEvent, SpindleResult,
-    StreamCardHandle, ThreadRef, ThreadTarget,
+    Actor, ActorKind, AgentPreset, ApprovalCardSpec, BotIdentity, CreateThreadRequest, EventKind,
+    ImPlatform, ImPluginConfig, ImTransport, InboundImEvent, Mention, OutboundMessage, SessionId,
+    SpindleEvent, SpindleResult, StreamCardHandle, ThreadRef, ThreadTarget,
 };
 use spindle_gateway::{GatewayConfig, SpindleGateway, build_router};
+use spindle_plugin::PluginImTransport;
 use spindle_store::SqliteStore;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
@@ -238,6 +239,16 @@ while True:
                 }
             }
         })
+
+        if "WAIT_CANCEL" in text:
+            while True:
+                msg = read_msg()
+                if msg is None:
+                    sys.exit(0)
+                if msg.get("method") == "session/cancel":
+                    send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+                    break
+            continue
 
         if "NEED_APPROVAL" in text:
             next_req_id += 1
@@ -581,6 +592,244 @@ async fn mcp_thread_collaboration_at_trigger_and_approval_e2e() {
     )
     .await;
 
+    server.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn presets_interrupt_ask_user_hook_interact_and_js_plugin_e2e() {
+    let tmp = std::env::temp_dir().join(format!("spindle-plugin-e2e-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let acp_script = write_fake_acp_agent(&tmp);
+
+    // Reserve a free loopback port for the example JS IM plugin HTTP harness.
+    let plugin_port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let plugin_script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sdk/js/examples/http-im-plugin.mjs");
+    let mut plugin_env = BTreeMap::new();
+    plugin_env.insert("SPINDLE_PLUGIN_HTTP_PORT".into(), plugin_port.to_string());
+
+    let im = Arc::new(
+        PluginImTransport::new(ImPluginConfig {
+            command: "node".into(),
+            args: vec![plugin_script.to_string_lossy().into_owned()],
+            env: plugin_env,
+            platform: Some(ImPlatform::Plugin),
+        })
+        .expect("plugin transport"),
+    );
+
+    let mut agents = BTreeMap::new();
+    agents.insert(
+        "demo".into(),
+        AgentPreset {
+            runtime: "acp".into(),
+            command: "python3".into(),
+            args: vec![acp_script.to_string_lossy().into_owned()],
+            env: BTreeMap::new(),
+            model: None,
+            hooks: false,
+        },
+    );
+
+    let store = Arc::new(SqliteStore::open(tmp.join("spindle.db")).expect("open sqlite"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let gateway = SpindleGateway::new(
+        store,
+        Arc::new(AcpRuntime::new()),
+        im,
+        GatewayConfig {
+            agents,
+            default_agent: Some("demo".into()),
+            default_target: Some(ThreadTarget::Group {
+                chat_id: "plugin_chat_1".into(),
+            }),
+            hook_base_url: Some(base_url.clone()),
+            ..GatewayConfig::default()
+        },
+    );
+    gateway.start().await.expect("start gateway with JS plugin");
+    let mut events_rx = gateway.subscribe_events();
+    let router = build_router(gateway.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let http = reqwest::Client::new();
+    let plugin_base = format!("http://127.0.0.1:{plugin_port}");
+
+    // 1. Verify spindle_agents exposes configured presets
+    let listed = mcp_call(&http, &base_url, "spindle_agents", json!({})).await;
+    assert_eq!(listed["default_agent"], json!("demo"));
+    assert_eq!(listed["agents"]["demo"]["runtime"], json!("acp"));
+
+    // 2. Spawn using ONLY preset name + cwd (title & target auto-resolved!)
+    let spawned = mcp_call(
+        &http,
+        &base_url,
+        "spindle_spawn",
+        json!({
+            "agent": "demo",
+            "cwd": tmp.to_str().unwrap(),
+            "prompt": "WAIT_CANCEL hold open"
+        }),
+    )
+    .await;
+    let session_id = SessionId(spawned["id"].as_str().unwrap().to_owned());
+    assert_eq!(spawned["thread"]["chat_id"], json!("plugin_chat_1"));
+    assert!(!spawned["title"].as_str().unwrap_or("").is_empty());
+
+    // Wait until turn enters Working state
+    let working = wait_for_event(&mut events_rx, &session_id, EventKind::StateChanged).await;
+    assert_eq!(working.payload["state"], json!("working"));
+
+    // 3. Interrupt the running turn with a new prompt (`interrupt: true`)
+    let _ = mcp_call(
+        &http,
+        &base_url,
+        "spindle_post",
+        json!({
+            "session_id": session_id.as_str(),
+            "text": "REDIRECTED-AFTER-INTERRUPT",
+            "mention_worker": true,
+            "interrupt": true
+        }),
+    )
+    .await;
+    wait_for_event(&mut events_rx, &session_id, EventKind::TurnCancelled).await;
+    let completed = wait_for_event(&mut events_rx, &session_id, EventKind::TurnCompleted).await;
+    assert!(
+        completed.payload["final_text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("REDIRECTED-AFTER-INTERRUPT")
+    );
+
+    // 4. AskUserQuestion via MCP -> JS IM plugin renders question -> inbound answer unblocks MCP!
+    let http_ask = http.clone();
+    let base_ask = base_url.clone();
+    let sid_ask = session_id.as_str().to_owned();
+    let ask_task = tokio::spawn(async move {
+        mcp_call(
+            &http_ask,
+            &base_ask,
+            "spindle_ask_user",
+            json!({
+                "session_id": sid_ask,
+                "title": "Pick deploy target",
+                "prompt": "Which environment should we deploy to?",
+                "options": [
+                    { "id": "staging", "label": "Staging", "description": "Safe pre-prod" },
+                    { "id": "prod", "label": "Production" }
+                ],
+                "allow_free_text": true,
+                "timeout_secs": 15
+            }),
+        )
+        .await
+    });
+
+    let q_ev = wait_for_event(&mut events_rx, &session_id, EventKind::QuestionAsked).await;
+    let question_id = q_ev.payload["question_id"].as_str().unwrap().to_owned();
+
+    // Push QuestionAnswered inbound event into the real Node JS IM plugin!
+    let inbound_resp = http
+        .post(format!("{plugin_base}/inbound"))
+        .json(&json!({
+            "type": "question_answered",
+            "platform": "plugin",
+            "session_id": session_id.as_str(),
+            "question_id": question_id,
+            "selected_option_ids": ["staging"],
+            "free_text": "canary 10%",
+            "cancelled": false,
+            "operator": { "kind": "human", "id": "u_plugin_1", "name": "Leo" }
+        }))
+        .send()
+        .await
+        .expect("plugin inbound question answer");
+    assert_eq!(inbound_resp.status().as_u16(), 202);
+
+    let answer = ask_task.await.expect("ask task join");
+    assert_eq!(answer["selected_option_ids"], json!(["staging"]));
+    assert_eq!(answer["free_text"], json!("canary 10%"));
+    assert_eq!(answer["cancelled"], json!(false));
+
+    // 5. Bidirectional blocking Hook `/api/v1/internal/hooks/{id}/interact` (Approval)
+    let http_hook = http.clone();
+    let base_hook = base_url.clone();
+    let sid_hook = session_id.as_str().to_owned();
+    let hook_task = tokio::spawn(async move {
+        http_hook
+            .post(format!(
+                "{base_hook}/api/v1/internal/hooks/{sid_hook}/interact"
+            ))
+            .json(&json!({
+                "type": "approval",
+                "title": "Run migration",
+                "summary": "Execute schema check",
+                "details": "pnpm db:migrate --dry-run"
+            }))
+            .send()
+            .await
+            .expect("interact hook request")
+            .json::<Value>()
+            .await
+            .expect("interact hook json")
+    });
+
+    let appr_ev = wait_for_event(&mut events_rx, &session_id, EventKind::ApprovalRequested).await;
+    let approval_id = appr_ev.payload["approval_id"].as_str().unwrap().to_owned();
+
+    let inbound_appr = http
+        .post(format!("{plugin_base}/inbound"))
+        .json(&json!({
+            "type": "approval_action",
+            "platform": "plugin",
+            "session_id": session_id.as_str(),
+            "approval_id": approval_id,
+            "option_id": "allow",
+            "operator": { "kind": "human", "id": "u_plugin_1", "name": "Leo" }
+        }))
+        .send()
+        .await
+        .expect("plugin inbound approval");
+    assert_eq!(inbound_appr.status().as_u16(), 202);
+
+    let hook_resp = hook_task.await.expect("hook interact join");
+    assert_eq!(hook_resp["type"], json!("approval"));
+    assert_eq!(hook_resp["decision"]["option_id"], json!("allow"));
+    assert_eq!(hook_resp["decision"]["cancelled"], json!(false));
+
+    // Verify JS plugin recorded threads, question card update, and structured approval card details
+    let plugin_state: Value = http
+        .get(format!("{plugin_base}/state"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(plugin_state["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(plugin_state["questions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        plugin_state["approvals"][0]["spec"]["details"],
+        json!("pnpm db:migrate --dry-run")
+    );
+
+    let _ = mcp_call(
+        &http,
+        &base_url,
+        "spindle_close",
+        json!({ "session_id": session_id.as_str() }),
+    )
+    .await;
     server.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -356,7 +356,7 @@ async fn herdr_zero_hook_osc_approval_and_attach_e2e() {
         .to_owned();
     assert!(!im_state.lock().await.approval_cards.is_empty());
 
-    // Resolve approval via MCP (allow_yes -> sends y + enter)
+    // Resolve approval via MCP using clean semantic option ("allow" auto-maps to y+enter for y/n prompt)
     let _ = mcp_call(
         &http,
         &base_url,
@@ -364,7 +364,7 @@ async fn herdr_zero_hook_osc_approval_and_attach_e2e() {
         json!({
             "session_id": session_id.as_str(),
             "approval_id": approval_id,
-            "option_id": "allow_yes"
+            "option_id": "allow"
         }),
     )
     .await;
@@ -573,7 +573,7 @@ async fn rex_zero_hook_osc_approval_and_attach_e2e() {
         json!({
             "session_id": session_id.as_str(),
             "approval_id": approval_id,
-            "option_id": "allow_yes"
+            "option_id": "allow"
         }),
     )
     .await;
@@ -797,6 +797,121 @@ async fn optional_hook_enrichment_and_cleanup_e2e() {
         "session-scoped temp hook dir must be cleaned up on close"
     );
 
+    server.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+#[ignore = "requires local hc (herdr-core) server running"]
+async fn herdr_zero_hook_jsonl_autodiscovery_e2e() {
+    let tmp = std::env::temp_dir().join(format!("spindle-jsonl-e2e-{}", Uuid::new_v4()));
+    let work_dir = tmp.join("repo");
+    let claude_cfg = tmp.join("claude_home");
+    let bin_dir = tmp.join("bin");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    std::fs::create_dir_all(&claude_cfg).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    // Create a fake `claude` executable that prints noisy TUI junk to stdout while writing
+    // a clean Claude-format JSONL transcript to `$CLAUDE_CONFIG_DIR/projects/<encoded-cwd>/s.jsonl`.
+    let fake_claude = bin_dir.join("claude");
+    std::fs::write(
+        &fake_claude,
+        r#"#!/usr/bin/env python3
+import json, os, sys
+
+def osc(p):
+    sys.stdout.write(f"\x1b]7501;{p}\x07")
+    sys.stdout.flush()
+
+cwd = os.getcwd().rstrip("/")
+encoded = "".join(c if (c.isalnum() or c in "-_") else "-" for c in cwd)
+proj_dir = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", encoded)
+os.makedirs(proj_dir, exist_ok=True)
+jsonl_path = os.path.join(proj_dir, "session.jsonl")
+
+print("╭── NOISY TUI BANNER ──╮", flush=True)
+osc("state=idle")
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    osc("state=working")
+    print("│ spinner... ▓▓▓░ │", flush=True)
+    with open(jsonl_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps({
+            "type": "assistant",
+            "message": {"content": [{"type": "text", "text": f"CLEAN-JSONL-REPLY:{line}"}]}
+        }) + "\n")
+    print("╰── FOOTER STATUS ──╯", flush=True)
+    osc("state=done")
+"#,
+    )
+    .expect("write fake claude");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Point spindle-core's read-only Claude discovery at our isolated temp dir for this test.
+    let prev_cfg = std::env::var_os("CLAUDE_CONFIG_DIR");
+    unsafe {
+        std::env::set_var("CLAUDE_CONFIG_DIR", &claude_cfg);
+    }
+
+    let mut runtimes: HashMap<String, Arc<dyn AgentRuntime>> = HashMap::new();
+    runtimes.insert("herdr".into(), Arc::new(HerdrRuntime::new()));
+
+    let (gateway, _im_state, base_url, server) =
+        start_gateway(&tmp.join("db.sqlite"), "herdr", runtimes).await;
+    let mut events = gateway.subscribe_events();
+    let http = reqwest::Client::new();
+
+    let spawned = mcp_call(
+        &http,
+        &base_url,
+        "spindle_spawn",
+        json!({
+            "title": "Zero-Hook JSONL Discovery E2E",
+            "target": { "kind": "group", "chat_id": "oc_jsonl_e2e" },
+            "cwd": work_dir.to_str().unwrap(),
+            "runtime": "herdr",
+            "enable_hooks": false,
+            "command": fake_claude.to_str().unwrap(),
+            "env": { "CLAUDE_CONFIG_DIR": claude_cfg.to_str().unwrap() },
+            "prompt": "TURN-ALPHA"
+        }),
+    )
+    .await;
+    let session_id = SessionId(spawned["id"].as_str().unwrap().to_owned());
+    assert_eq!(spawned["metadata"]["hooks_enabled"], Value::Bool(false));
+
+    let turn1 = wait_event(&mut events, 20, "zero-hook JSONL turn 1", |ev| {
+        ev.session_id == session_id && ev.kind == EventKind::TurnCompleted
+    })
+    .await;
+    // Must be exact clean Markdown from JSONL, NOT the noisy TUI borders!
+    assert_eq!(
+        turn1.payload["final_text"].as_str(),
+        Some("CLEAN-JSONL-REPLY:TURN-ALPHA")
+    );
+
+    let _ = mcp_call(
+        &http,
+        &base_url,
+        "spindle_close",
+        json!({ "session_id": session_id.as_str() }),
+    )
+    .await;
+
+    unsafe {
+        match prev_cfg {
+            Some(val) => std::env::set_var("CLAUDE_CONFIG_DIR", val),
+            None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
+        }
+    }
     server.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }

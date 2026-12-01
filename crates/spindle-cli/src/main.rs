@@ -4,10 +4,13 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use spindle_acp::AcpRuntime;
-use spindle_core::{Actor, ActorKind, AgentRuntime, EventKind, ThreadTarget};
+use spindle_core::{
+    Actor, ActorKind, AgentRuntime, EventKind, ImTransport, QuestionOption, ThreadTarget,
+};
 use spindle_gateway::{SpindleGateway, build_router};
 use spindle_herdr::HerdrRuntime;
 use spindle_im_feishu::FeishuTransport;
+use spindle_plugin::PluginImTransport;
 use spindle_rex::RexRuntime;
 use spindle_store::SqliteStore;
 use std::collections::HashMap;
@@ -27,10 +30,17 @@ struct Cli {
 
 #[derive(Debug, clap::Args)]
 struct SpawnArgs {
+    /// Optional initial prompt message.
+    prompt_pos: Option<String>,
+    /// Named agent preset defined in config.toml (`[agents.<name>]`).
     #[arg(long)]
-    title: String,
+    agent: Option<String>,
+    /// Optional thread title (auto-derived if omitted).
     #[arg(long)]
-    cwd: String,
+    title: Option<String>,
+    /// Working directory (defaults to current directory).
+    #[arg(long)]
+    cwd: Option<String>,
     #[arg(long, conflicts_with = "owner_open_id")]
     chat_id: Option<String>,
     #[arg(long, conflicts_with = "chat_id")]
@@ -43,11 +53,14 @@ struct SpawnArgs {
     #[arg(long)]
     runtime: Option<String>,
     /// Attach an existing herdr terminal or rex block instead of spawning a new command.
-    #[arg(long)]
+    #[arg(long, alias = "attach")]
     attach_ref: Option<String>,
-    /// Enable opt-in temporary session-scoped hooks (defaults to false).
-    #[arg(long)]
+    /// Enable opt-in temporary session-scoped hooks.
+    #[arg(long, alias = "hooks", conflicts_with = "no_hooks")]
     enable_hooks: bool,
+    /// Explicitly disable hooks (overrides preset `hooks = true`).
+    #[arg(long)]
+    no_hooks: bool,
     #[arg(long)]
     prompt: Option<String>,
     #[arg(long)]
@@ -60,34 +73,70 @@ struct SpawnArgs {
     watch: Vec<String>,
     #[arg(long)]
     sender_name: Option<String>,
+    /// Trailing command and arguments after `--` (or extra args when `--agent` is set).
+    #[arg(last = true)]
+    trailing: Vec<String>,
+}
+
+#[derive(Debug, clap::Args)]
+struct AttachArgs {
+    /// Existing terminal or block reference (e.g. `t2` or `session:xxx|block:yyy`).
+    attach_ref: String,
+    /// Optional initial prompt message.
+    prompt: Option<String>,
+    #[arg(long)]
+    title: Option<String>,
+    #[arg(long)]
+    cwd: Option<String>,
+    #[arg(long, conflicts_with = "owner_open_id")]
+    chat_id: Option<String>,
+    #[arg(long, conflicts_with = "chat_id")]
+    owner_open_id: Option<String>,
+    #[arg(long = "collaborator")]
+    collaborators: Vec<String>,
+    #[arg(long)]
+    p2p_chat_id: Option<String>,
+    #[arg(long)]
+    runtime: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Start the resident Spindle gateway daemon (Feishu WS + ACP/Herdr/Rex + MCP + HTTP/SSE).
+    /// Start the resident Spindle gateway daemon (Feishu/Plugin IM + ACP/Herdr/Rex + MCP + HTTP/SSE).
     Daemon {
         #[arg(long, default_value = "127.0.0.1:7841")]
         listen: String,
         #[arg(long)]
         db: Option<PathBuf>,
         #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
         env_file: Option<PathBuf>,
     },
     /// Check daemon health.
     Status,
+    /// List configured agent presets (`[agents.<name>]`).
+    Agents,
     /// Spawn or attach a worker session bound to a new IM thread.
     Spawn(Box<SpawnArgs>),
+    /// Attach an existing herdr terminal or rex block to a new IM thread.
+    Attach(Box<AttachArgs>),
     /// Post a message to a session thread (pass --mention-worker to trigger the worker).
     Post {
         session_id: String,
         text: String,
         #[arg(long)]
         mention_worker: bool,
+        /// Interrupt the active turn before sending this message.
+        #[arg(long)]
+        interrupt: bool,
         #[arg(long)]
         sender_name: Option<String>,
         #[arg(long)]
         sender_id: Option<String>,
     },
+    /// Cancel the currently active turn without closing the session.
+    Cancel { session_id: String },
     /// Resolve a pending approval request.
     Approve {
         session_id: String,
@@ -95,6 +144,23 @@ enum Commands {
         option_id: String,
         #[arg(long)]
         cancel: bool,
+    },
+    /// Post an interactive AskUserQuestion card and wait for the answer.
+    Ask {
+        session_id: String,
+        prompt: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long = "option")]
+        options: Vec<String>,
+        #[arg(long)]
+        multi_select: bool,
+        #[arg(long)]
+        free_text: bool,
+        #[arg(long)]
+        placeholder: Option<String>,
+        #[arg(long)]
+        timeout_secs: Option<u64>,
     },
     /// Read unified context entries for a session thread.
     Context {
@@ -122,12 +188,15 @@ enum Commands {
         #[arg(long)]
         all: bool,
     },
-    /// Close a session and terminate its worker process.
+    /// Close a session and terminate its worker process (or detach an attached terminal).
     Close {
         session_id: String,
         #[arg(long)]
         summary: Option<String>,
     },
+    /// Shorthand for `spindle spawn --agent <preset> [prompt] [-- <extra_args...>]`.
+    #[command(external_subcommand)]
+    Preset(Vec<String>),
 }
 
 #[tokio::main]
@@ -147,67 +216,65 @@ async fn main() -> Result<()> {
         Commands::Daemon {
             listen,
             db,
+            config,
             env_file,
-        } => run_daemon(listen, db, env_file).await?,
+        } => run_daemon(listen, db, config, env_file).await?,
         Commands::Status => {
             let resp: Value = send_json(http.get(format!("{endpoint}/api/v1/health"))).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
+        Commands::Agents => {
+            let resp: Value = send_json(http.get(format!("{endpoint}/api/v1/agents"))).await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
         Commands::Spawn(spawn) => {
-            let SpawnArgs {
-                title,
-                cwd,
-                chat_id,
-                owner_open_id,
-                collaborators,
-                p2p_chat_id,
-                runtime,
-                attach_ref,
-                enable_hooks,
-                prompt,
-                command,
-                args,
-                model,
-                watch,
-                sender_name,
-            } = *spawn;
-            let target = match (chat_id, owner_open_id) {
-                (Some(chat_id), None) => ThreadTarget::Group { chat_id },
-                (None, Some(owner_open_id)) => ThreadTarget::DirectUser {
-                    owner_open_id,
-                    collaborator_open_ids: collaborators,
-                    p2p_chat_id,
-                },
-                _ => bail!("provide either --chat-id or --owner-open-id"),
+            let resp = dispatch_spawn(&http, &endpoint, *spawn).await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::Attach(attach) => {
+            let spawn = SpawnArgs {
+                prompt_pos: attach.prompt,
+                agent: None,
+                title: attach.title,
+                cwd: attach.cwd,
+                chat_id: attach.chat_id,
+                owner_open_id: attach.owner_open_id,
+                collaborators: attach.collaborators,
+                p2p_chat_id: attach.p2p_chat_id,
+                runtime: attach.runtime,
+                attach_ref: Some(attach.attach_ref),
+                enable_hooks: false,
+                no_hooks: false,
+                prompt: None,
+                command: None,
+                args: Vec::new(),
+                model: None,
+                watch: Vec::new(),
+                sender_name: None,
+                trailing: Vec::new(),
             };
-            let watch_events = parse_event_kinds(&watch)?;
-            let initiated_by = sender_name.map(|name| Actor {
-                kind: ActorKind::HostBot,
-                id: "cli".into(),
-                name,
-            });
-            let body = json!({
-                "title": title,
-                "target": target,
-                "cwd": cwd,
-                "runtime": runtime,
-                "attach_ref": attach_ref,
-                "enable_hooks": enable_hooks,
-                "command": command,
-                "args": args,
-                "model": model,
-                "prompt": prompt,
-                "watch_events": watch_events,
-                "initiated_by": initiated_by,
-            });
-            let resp: Value =
-                send_json(http.post(format!("{endpoint}/api/v1/sessions")).json(&body)).await?;
+            let resp = dispatch_spawn(&http, &endpoint, spawn).await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::Preset(raw) => {
+            let Some((preset_name, rest)) = raw.split_first() else {
+                bail!("missing agent preset name (run `spindle agents` to list presets)");
+            };
+            let spawn = parse_preset_shorthand(preset_name, rest)?;
+            let resp = dispatch_spawn(&http, &endpoint, spawn)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to start preset '{preset_name}' (run `spindle agents` to see configured presets)"
+                    )
+                })?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         Commands::Post {
             session_id,
             text,
             mention_worker,
+            interrupt,
             sender_name,
             sender_id,
         } => {
@@ -220,12 +287,19 @@ async fn main() -> Result<()> {
                 "text": text,
                 "sender": sender,
                 "mention_worker": mention_worker,
+                "interrupt": interrupt,
             });
             let resp: Value = send_json(
                 http.post(format!("{endpoint}/api/v1/sessions/{session_id}/post"))
                     .json(&body),
             )
             .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::Cancel { session_id } => {
+            let resp: Value =
+                send_json(http.post(format!("{endpoint}/api/v1/sessions/{session_id}/cancel")))
+                    .await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         Commands::Approve {
@@ -241,6 +315,47 @@ async fn main() -> Result<()> {
             });
             let resp: Value = send_json(
                 http.post(format!("{endpoint}/api/v1/sessions/{session_id}/approve"))
+                    .json(&body),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::Ask {
+            session_id,
+            prompt,
+            title,
+            options,
+            multi_select,
+            free_text,
+            placeholder,
+            timeout_secs,
+        } => {
+            let parsed_options: Vec<QuestionOption> = options
+                .into_iter()
+                .enumerate()
+                .map(|(idx, raw)| {
+                    let (label, description) = match raw.split_once(':') {
+                        Some((l, d)) => (l.trim().to_owned(), Some(d.trim().to_owned())),
+                        None => (raw.trim().to_owned(), None),
+                    };
+                    QuestionOption {
+                        id: format!("opt_{}", idx + 1),
+                        label,
+                        description,
+                    }
+                })
+                .collect();
+            let body = json!({
+                "title": title,
+                "prompt": prompt,
+                "options": parsed_options,
+                "multi_select": multi_select,
+                "allow_free_text": free_text,
+                "placeholder": placeholder,
+                "timeout_secs": timeout_secs,
+            });
+            let resp: Value = send_json(
+                http.post(format!("{endpoint}/api/v1/sessions/{session_id}/ask"))
                     .json(&body),
             )
             .await?;
@@ -319,12 +434,97 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn parse_preset_shorthand(preset: &str, rest: &[String]) -> Result<SpawnArgs> {
+    let mut argv = Vec::with_capacity(rest.len() + 3);
+    argv.push("spindle-spawn".to_owned());
+    argv.push("--agent".to_owned());
+    argv.push(preset.to_owned());
+    argv.extend(rest.iter().cloned());
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        spawn: SpawnArgs,
+    }
+    let parsed = Wrapper::try_parse_from(argv)?;
+    Ok(parsed.spawn)
+}
+
+async fn dispatch_spawn(http: &reqwest::Client, endpoint: &str, spawn: SpawnArgs) -> Result<Value> {
+    let cwd = match spawn.cwd {
+        Some(cwd) if !cwd.trim().is_empty() => cwd,
+        _ => std::env::current_dir()
+            .context("failed to determine current directory")?
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let target = match (spawn.chat_id, spawn.owner_open_id) {
+        (Some(chat_id), None) => Some(ThreadTarget::Group { chat_id }),
+        (None, Some(owner_open_id)) => Some(ThreadTarget::DirectUser {
+            owner_open_id,
+            collaborator_open_ids: spawn.collaborators,
+            p2p_chat_id: spawn.p2p_chat_id,
+        }),
+        (None, None) => None,
+        (Some(_), Some(_)) => bail!("provide either --chat-id or --owner-open-id"),
+    };
+
+    let (command, args, extra_args) = if spawn.agent.is_some() {
+        let explicit_args = (!spawn.args.is_empty()).then_some(spawn.args);
+        (spawn.command, explicit_args, spawn.trailing)
+    } else if !spawn.trailing.is_empty() && spawn.command.is_none() {
+        let mut iter = spawn.trailing.into_iter();
+        let cmd = iter.next();
+        let mut combined: Vec<String> = iter.collect();
+        combined.extend(spawn.args);
+        (cmd, Some(combined), Vec::new())
+    } else {
+        let explicit_args = (!spawn.args.is_empty()).then_some(spawn.args);
+        (spawn.command, explicit_args, spawn.trailing)
+    };
+
+    let enable_hooks = if spawn.enable_hooks {
+        Some(true)
+    } else if spawn.no_hooks {
+        Some(false)
+    } else {
+        None
+    };
+
+    let prompt = spawn.prompt.or(spawn.prompt_pos);
+    let watch_events = parse_event_kinds(&spawn.watch)?;
+    let initiated_by = spawn.sender_name.map(|name| Actor {
+        kind: ActorKind::HostBot,
+        id: "cli".into(),
+        name,
+    });
+
+    let body = json!({
+        "agent": spawn.agent,
+        "title": spawn.title,
+        "target": target,
+        "cwd": cwd,
+        "runtime": spawn.runtime,
+        "attach_ref": spawn.attach_ref,
+        "enable_hooks": enable_hooks,
+        "command": command,
+        "args": args,
+        "extra_args": extra_args,
+        "model": spawn.model,
+        "prompt": prompt,
+        "watch_events": watch_events,
+        "initiated_by": initiated_by,
+    });
+    send_json(http.post(format!("{endpoint}/api/v1/sessions")).json(&body)).await
+}
+
 async fn run_daemon(
     listen: String,
     db_override: Option<PathBuf>,
+    config_file: Option<PathBuf>,
     env_file: Option<PathBuf>,
 ) -> Result<()> {
-    let cfg = config::load_daemon_config(listen, db_override, env_file)?;
+    let cfg = config::load_daemon_config(listen, db_override, config_file, env_file)?;
     let store = Arc::new(SqliteStore::open(&cfg.db_path)?);
     let mut runtimes: HashMap<String, Arc<dyn AgentRuntime>> = HashMap::new();
     runtimes.insert("acp".into(), Arc::new(AcpRuntime::new()));
@@ -341,7 +541,10 @@ async fn run_daemon(
                 .with_default_session(cfg.rex_session),
         ),
     );
-    let im = Arc::new(FeishuTransport::new(cfg.feishu)?);
+    let im: Arc<dyn ImTransport> = match cfg.im {
+        config::ImBackendConfig::Feishu(feishu) => Arc::new(FeishuTransport::new(*feishu)?),
+        config::ImBackendConfig::Plugin(plugin) => Arc::new(PluginImTransport::new(plugin)?),
+    };
     let gateway =
         SpindleGateway::with_runtimes(store, cfg.default_runtime, runtimes, im, cfg.gateway);
     gateway

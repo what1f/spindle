@@ -1,14 +1,15 @@
 use serde_json::{Value, json};
 use spindle_acp::AcpRuntime;
 use spindle_core::{
-    ActorKind, AgentRuntime, EventKind, ImPlatform, SessionId, SpindleEvent, SpindleStore,
+    ActorKind, AgentPreset, AgentRuntime, EventKind, ImPlatform, SessionId, SpindleEvent,
+    SpindleStore, ThreadTarget,
 };
 use spindle_gateway::{GatewayConfig, SpindleGateway, build_router};
 use spindle_herdr::HerdrRuntime;
 use spindle_im_feishu::{FeishuConfig, FeishuTransport};
 use spindle_rex::RexRuntime;
 use spindle_store::SqliteStore;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -245,12 +246,56 @@ async fn live_feishu_three_party_and_herdr_e2e() {
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://{addr}");
 
+    let osc_script = tmp.join("feishu_herdr_agent.py");
+    std::fs::write(
+        &osc_script,
+        r#"import base64, sys
+def osc(p):
+    sys.stdout.write(f"\x1b]7501;{p}\x07")
+    sys.stdout.flush()
+print("HERDR-FEISHU-READY", flush=True)
+osc("state=idle")
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    osc("state=working")
+    msg_b64 = base64.b64encode(b"Allow running deploy check?").decode("ascii")
+    print("Need permission (y/n):", flush=True)
+    osc(f"state=blocked:kind=permission:msg={msg_b64}")
+    ans = sys.stdin.readline().strip().lower()
+    osc("state=working")
+    print(f"HERDR-LIVE-FEISHU-OK:{ans}", flush=True)
+    osc("state=done")
+"#,
+    )
+    .expect("write osc script");
+
+    let mut agents = BTreeMap::new();
+    agents.insert(
+        "herdr-demo".into(),
+        AgentPreset {
+            runtime: "herdr".into(),
+            command: "python3".into(),
+            args: vec!["-u".into(), osc_script.to_string_lossy().into_owned()],
+            env: BTreeMap::new(),
+            model: None,
+            hooks: false,
+        },
+    );
+
     let gateway = SpindleGateway::with_runtimes(
         store,
         "acp",
         runtimes,
         im,
         GatewayConfig {
+            agents,
+            default_target: Some(ThreadTarget::DirectUser {
+                owner_open_id: owner_open_id.clone(),
+                collaborator_open_ids: vec![host_app_id.clone()],
+                p2p_chat_id: None,
+            }),
             default_agent_command: "jimu".into(),
             default_agent_args: vec![
                 "acp".into(),
@@ -262,6 +307,7 @@ async fn live_feishu_three_party_and_herdr_e2e() {
             ],
             default_model: Some("gpt-6-luna".into()),
             hook_base_url: Some(base_url.clone()),
+            ..GatewayConfig::default()
         },
     );
     gateway.start().await.expect("start gateway & Feishu WS");
@@ -449,48 +495,14 @@ async fn live_feishu_three_party_and_herdr_e2e() {
     )
     .await;
 
-    // === Part B: Real Feishu Thread + Herdr (hc) Zero-Hook Runtime + Approval Card ===
-    let osc_script = tmp.join("feishu_herdr_agent.py");
-    std::fs::write(
-        &osc_script,
-        r#"import base64, sys
-def osc(p):
-    sys.stdout.write(f"\x1b]7501;{p}\x07")
-    sys.stdout.flush()
-print("HERDR-FEISHU-READY", flush=True)
-osc("state=idle")
-for raw in sys.stdin:
-    line = raw.strip()
-    if not line:
-        continue
-    osc("state=working")
-    msg_b64 = base64.b64encode(b"Allow running deploy check?").decode("ascii")
-    print("Need permission (y/n):", flush=True)
-    osc(f"state=blocked:kind=permission:msg={msg_b64}")
-    ans = sys.stdin.readline().strip().lower()
-    osc("state=working")
-    print(f"HERDR-LIVE-FEISHU-OK:{ans}", flush=True)
-    osc("state=done")
-"#,
-    )
-    .expect("write osc script");
-
+    // === Part B: Real Feishu Thread via Preset + Structured Approval Card + AskUserQuestion Form Card ===
     let herdr_spawned = mcp_call(
         &http,
         &base_url,
         "spindle_spawn",
         json!({
-            "title": "Spindle Live Herdr Zero-Hook E2E",
-            "target": {
-                "kind": "direct_user",
-                "owner_open_id": owner_open_id,
-                "collaborator_open_ids": [host_app_id]
-            },
+            "agent": "herdr-demo",
             "cwd": tmp.to_str().unwrap(),
-            "runtime": "herdr",
-            "enable_hooks": false,
-            "command": "python3",
-            "args": ["-u", osc_script.to_str().unwrap()],
             "prompt": "Run deploy check"
         }),
     )
@@ -502,7 +514,9 @@ for raw in sys.stdin:
     })
     .await;
     let approval_id = approval.payload["approval_id"].as_str().unwrap().to_owned();
+    assert!(approval.payload["im_message_id"].as_str().is_some());
 
+    // Approve using clean semantic option ("allow" auto-maps to y+enter)
     let _ = mcp_call(
         &http,
         &base_url,
@@ -510,7 +524,7 @@ for raw in sys.stdin:
         json!({
             "session_id": herdr_sid.as_str(),
             "approval_id": approval_id,
-            "option_id": "allow_yes"
+            "option_id": "allow"
         }),
     )
     .await;
@@ -526,13 +540,67 @@ for raw in sys.stdin:
             .contains("HERDR-LIVE-FEISHU-OK:y")
     );
 
+    // Verify native Feishu AskUserQuestion interactive form card posts and updates cleanly!
+    let http_ask = http.clone();
+    let base_ask = base_url.clone();
+    let sid_ask = herdr_sid.as_str().to_owned();
+    let ask_task = tokio::spawn(async move {
+        mcp_call(
+            &http_ask,
+            &base_ask,
+            "spindle_ask_user",
+            json!({
+                "session_id": sid_ask,
+                "title": "Confirm rollout strategy",
+                "prompt": "Select the target environment and add any notes:",
+                "options": [
+                    { "id": "staging", "label": "Staging", "description": "Canary verification first" },
+                    { "id": "prod", "label": "Production", "description": "Full rollout" }
+                ],
+                "allow_free_text": true,
+                "placeholder": "Optional notes",
+                "timeout_secs": 30
+            }),
+        )
+        .await
+    });
+
+    let asked = wait_event_matching(
+        &mut events_rx,
+        30,
+        "Feishu AskUserQuestion card posted",
+        |ev| ev.session_id == herdr_sid && ev.kind == EventKind::QuestionAsked,
+    )
+    .await;
+    let question_id = asked.payload["question_id"].as_str().unwrap().to_owned();
+    assert!(
+        asked.payload["im_message_id"].as_str().is_some(),
+        "Feishu AskUserQuestion card must return a real message_id: {}",
+        asked.payload
+    );
+
+    let answer_resp = http
+        .post(format!("{base_url}/api/v1/sessions/{herdr_sid}/answer"))
+        .json(&json!({
+            "question_id": question_id,
+            "selected_option_ids": ["staging"],
+            "free_text": "Verified live form card",
+            "cancelled": false
+        }))
+        .send()
+        .await
+        .expect("answer question request");
+    assert!(answer_resp.status().is_success());
+    let answer = ask_task.await.expect("ask task join");
+    assert_eq!(answer["selected_option_ids"], json!(["staging"]));
+
     let _ = mcp_call(
         &http,
         &base_url,
         "spindle_close",
         json!({
             "session_id": herdr_sid.as_str(),
-            "summary": "Herdr zero-hook live Feishu verification complete (OSC approval card + CardKit reply)."
+            "summary": "Live verification complete: preset spawn, structured approval card, AskUserQuestion form card, and CardKit reply."
         }),
     )
     .await;
