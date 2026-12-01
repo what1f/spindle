@@ -25,9 +25,46 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Debug, clap::Args)]
+struct SpawnArgs {
+    #[arg(long)]
+    title: String,
+    #[arg(long)]
+    cwd: String,
+    #[arg(long, conflicts_with = "owner_open_id")]
+    chat_id: Option<String>,
+    #[arg(long, conflicts_with = "chat_id")]
+    owner_open_id: Option<String>,
+    #[arg(long = "collaborator")]
+    collaborators: Vec<String>,
+    #[arg(long)]
+    p2p_chat_id: Option<String>,
+    /// Runtime backend: `acp`, `herdr`, or `rex`.
+    #[arg(long)]
+    runtime: Option<String>,
+    /// Attach an existing herdr terminal or rex block instead of spawning a new command.
+    #[arg(long)]
+    attach_ref: Option<String>,
+    /// Enable opt-in temporary session-scoped hooks (defaults to false).
+    #[arg(long)]
+    enable_hooks: bool,
+    #[arg(long)]
+    prompt: Option<String>,
+    #[arg(long)]
+    command: Option<String>,
+    #[arg(long = "arg")]
+    args: Vec<String>,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long, value_delimiter = ',')]
+    watch: Vec<String>,
+    #[arg(long)]
+    sender_name: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Start the resident Spindle gateway daemon (Feishu WS + ACP + MCP + HTTP/SSE).
+    /// Start the resident Spindle gateway daemon (Feishu WS + ACP/Herdr/Rex + MCP + HTTP/SSE).
     Daemon {
         #[arg(long, default_value = "127.0.0.1:7841")]
         listen: String,
@@ -39,41 +76,7 @@ enum Commands {
     /// Check daemon health.
     Status,
     /// Spawn or attach a worker session bound to a new IM thread.
-    Spawn {
-        #[arg(long)]
-        title: String,
-        #[arg(long)]
-        cwd: String,
-        #[arg(long, conflicts_with = "owner_open_id")]
-        chat_id: Option<String>,
-        #[arg(long, conflicts_with = "chat_id")]
-        owner_open_id: Option<String>,
-        #[arg(long = "collaborator")]
-        collaborators: Vec<String>,
-        #[arg(long)]
-        p2p_chat_id: Option<String>,
-        /// Runtime backend: `acp`, `herdr`, or `rex`.
-        #[arg(long)]
-        runtime: Option<String>,
-        /// Attach an existing herdr terminal or rex block instead of spawning a new command.
-        #[arg(long)]
-        attach_ref: Option<String>,
-        /// Enable opt-in temporary session-scoped hooks (defaults to false).
-        #[arg(long)]
-        enable_hooks: bool,
-        #[arg(long)]
-        prompt: Option<String>,
-        #[arg(long)]
-        command: Option<String>,
-        #[arg(long = "arg")]
-        args: Vec<String>,
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long, value_delimiter = ',')]
-        watch: Vec<String>,
-        #[arg(long)]
-        sender_name: Option<String>,
-    },
+    Spawn(Box<SpawnArgs>),
     /// Post a message to a session thread (pass --mention-worker to trigger the worker).
     Post {
         session_id: String,
@@ -150,23 +153,24 @@ async fn main() -> Result<()> {
             let resp: Value = send_json(http.get(format!("{endpoint}/api/v1/health"))).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
-        Commands::Spawn {
-            title,
-            cwd,
-            chat_id,
-            owner_open_id,
-            collaborators,
-            p2p_chat_id,
-            runtime,
-            attach_ref,
-            enable_hooks,
-            prompt,
-            command,
-            args,
-            model,
-            watch,
-            sender_name,
-        } => {
+        Commands::Spawn(spawn) => {
+            let SpawnArgs {
+                title,
+                cwd,
+                chat_id,
+                owner_open_id,
+                collaborators,
+                p2p_chat_id,
+                runtime,
+                attach_ref,
+                enable_hooks,
+                prompt,
+                command,
+                args,
+                model,
+                watch,
+                sender_name,
+            } = *spawn;
             let target = match (chat_id, owner_open_id) {
                 (Some(chat_id), None) => ThreadTarget::Group { chat_id },
                 (None, Some(owner_open_id)) => ThreadTarget::DirectUser {
