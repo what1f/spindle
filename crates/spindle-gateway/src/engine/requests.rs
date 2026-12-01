@@ -8,6 +8,9 @@ pub struct GatewayConfig {
     pub default_agent_command: String,
     pub default_agent_args: Vec<String>,
     pub default_model: Option<String>,
+    /// Optional local HTTP base URL (e.g. `http://127.0.0.1:7841`) used to build
+    /// per-session hook callback URLs when `enable_hooks` is requested.
+    pub hook_base_url: Option<String>,
 }
 
 impl Default for GatewayConfig {
@@ -16,6 +19,7 @@ impl Default for GatewayConfig {
             default_agent_command: "jimu".into(),
             default_agent_args: vec!["acp".into()],
             default_model: None,
+            hook_base_url: None,
         }
     }
 }
@@ -25,6 +29,15 @@ pub struct SpawnRequest {
     pub title: String,
     pub target: ThreadTarget,
     pub cwd: String,
+    /// Optional runtime selector (`acp`, `herdr`, `rex`). Defaults to gateway default runtime.
+    #[serde(default)]
+    pub runtime: Option<String>,
+    /// Optional existing terminal/block reference to attach instead of spawning a new process.
+    #[serde(default)]
+    pub attach_ref: Option<String>,
+    /// Opt-in temporary session-scoped hook enhancement (defaults to false).
+    #[serde(default)]
+    pub enable_hooks: bool,
     #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]

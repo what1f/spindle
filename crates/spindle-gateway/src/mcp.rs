@@ -138,9 +138,11 @@ fn tool_schemas() -> Value {
     json!([
         tool(
             "spindle_spawn",
-            "Start a worker session in a new thread.",
+            "Start or attach a worker session (acp, herdr, or rex) in a new thread.",
             json!({"title":string,"target":target,
-            "cwd":string,"command":string,"args":strings,"model":string,"env":{"type":"object","additionalProperties":string},
+            "cwd":string,"runtime":{"type":"string","enum":["acp","herdr","rex"]},
+            "attach_ref":string,"enable_hooks":boolean,
+            "command":string,"args":strings,"model":string,"env":{"type":"object","additionalProperties":string},
             "prompt":string,"watch_events":kinds,"initiated_by":actor,"metadata":{}}),
             &["title", "target", "cwd"]
         ),

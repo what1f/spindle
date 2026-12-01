@@ -183,6 +183,7 @@ async fn live_feishu_three_party_jimu_acp_collaboration() {
                 "--no-session".into(),
             ],
             default_model: Some("gpt-6-luna".into()),
+            hook_base_url: None,
         },
     );
     gateway.start().await.expect("start gateway & Feishu WS");

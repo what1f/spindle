@@ -1870,7 +1870,9 @@ dependencies = [
  "spindle-acp",
  "spindle-core",
  "spindle-gateway",
+ "spindle-herdr",
  "spindle-im-feishu",
+ "spindle-rex",
  "spindle-store",
  "tokio",
  "tracing",
@@ -1908,6 +1910,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "spindle-herdr"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "spindle-core",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "spindle-im-feishu"
 version = "0.1.0"
 dependencies = [
@@ -1923,6 +1938,19 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "spindle-rex"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "spindle-core",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

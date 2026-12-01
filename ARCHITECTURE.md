@@ -6,16 +6,19 @@ Spindle is a standalone local gateway daemon that binds a background coding agen
 
 ```
                   +--> spindle-store -----+
-                  |                       v
-spindle-cli ------+--> spindle-acp -------+--> spindle-core (pure types & traits, zero I/O)
+                  +--> spindle-acp -------+
+                  +--> spindle-herdr -----+--> spindle-core (pure types, traits & terminal helpers, zero I/O)
+spindle-cli ------+--> spindle-rex -------+
                   +--> spindle-im-feishu -+
                   +--> spindle-gateway ---+
 ```
 
 ### Hard Architectural Boundaries
-1. `spindle-core` has **zero** network, database, or subprocess dependencies. It owns all domain models, IDs, events, errors, and port traits (`SpindleStore`, `AgentRuntime`, `AgentSessionHandle`, `ImTransport`).
-2. `spindle-gateway` depends **only** on `spindle-core` (plus HTTP/MCP framing). It MUST NEVER depend on `spindle-store`, `spindle-acp`, or `spindle-im-feishu`. All concrete implementations are injected via traits from `spindle-cli` or E2E tests.
-3. `spindle-acp` implements `AgentRuntime` over ACP v1 JSON-RPC 2.0 stdio (`agent-client-protocol-schema`). It knows nothing about Feishu, MCP, or SQLite.
+1. `spindle-core` has **zero** network, database, or subprocess dependencies. It owns all domain models, IDs, events, errors, pure terminal text helpers (`terminal.rs`), and port traits (`SpindleStore`, `AgentRuntime`, `AgentSessionHandle`, `ImTransport`).
+2. `spindle-gateway` depends **only** on `spindle-core` (plus HTTP/MCP framing). It MUST NEVER depend on concrete store, runtime (`acp`/`herdr`/`rex`), or IM crates. All concrete implementations are injected via traits from `spindle-cli` or E2E tests.
+3. `spindle-acp`, `spindle-herdr` (`hc` / `herdr-core`), and `spindle-rex` (`rex`) each implement `AgentRuntime` independently.
+   - `spindle-herdr` and `spindle-rex` provide complete **zero-hook base capabilities** via native event streams (`hc events --json`, `rex events --json`, OSC 7501), screen delta capture, and `attach_ref` for existing terminals.
+   - Temporary session-scoped hooks (`enable_hooks: true`, default `false`) are strictly opt-in enhancements routed through `POST /api/v1/internal/hooks/{session_id}` into `AgentSessionHandle::ingest_hook_event` without mutating global agent config files.
 4. `spindle-im-feishu` implements `ImTransport` for Feishu (independent Worker Bot WebSocket long connection, topic group auto-creation/reuse for P2P targets, `reply_in_thread`, CardKit 2.0 streaming cards, interactive approval buttons, and P2P entry card). It knows nothing about ACP or SQLite.
 5. `spindle-store` implements `SpindleStore` on SQLite (WAL mode). It owns the persistent Source of Truth for sessions, bindings, unified context entries, monotonic event log, approvals, and dedicated Feishu topic groups.
 6. `spindle-cli` is the thin composition root (`spindle` binary): `daemon` (runs Gateway + Feishu WS + ACP runtime + MCP/HTTP server) and thin HTTP CLI subcommands (`spawn`, `post`, `approve`, `context`, `events`, `sessions`, `close`, `status`).

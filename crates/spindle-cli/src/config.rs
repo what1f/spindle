@@ -10,6 +10,11 @@ pub struct DaemonConfig {
     pub db_path: PathBuf,
     pub feishu: FeishuConfig,
     pub gateway: GatewayConfig,
+    pub default_runtime: String,
+    pub hc_bin: String,
+    pub hc_session: Option<String>,
+    pub rex_bin: String,
+    pub rex_session: String,
 }
 
 pub fn default_config_dir() -> PathBuf {
@@ -108,11 +113,26 @@ pub fn load_daemon_config(
     if listen.trim().is_empty() {
         bail!("listen address must not be empty");
     }
+    gateway.hook_base_url = Some(format!("http://{listen}"));
+
+    let default_runtime =
+        resolve(&file_env, "SPINDLE_DEFAULT_RUNTIME").unwrap_or_else(|| "acp".into());
+    let hc_bin = resolve(&file_env, "SPINDLE_HC_BIN").unwrap_or_else(|| "hc".into());
+    let hc_session = resolve(&file_env, "SPINDLE_HC_SESSION");
+    let rex_bin = resolve(&file_env, "SPINDLE_REX_BIN").unwrap_or_else(|| "rex".into());
+    let rex_session = resolve(&file_env, "SPINDLE_REX_SESSION")
+        .or_else(|| std::env::var("REX_SESSION").ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "spindle".into());
 
     Ok(DaemonConfig {
         listen,
         db_path,
         feishu,
         gateway,
+        default_runtime,
+        hc_bin,
+        hc_session,
+        rex_bin,
+        rex_session,
     })
 }

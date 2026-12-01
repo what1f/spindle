@@ -3,6 +3,8 @@ members = [
     "crates/spindle-core",
     "crates/spindle-store",
     "crates/spindle-acp",
+    "crates/spindle-herdr",
+    "crates/spindle-rex",
     "crates/spindle-im-feishu",
     "crates/spindle-gateway",
     "crates/spindle-cli",
@@ -18,6 +20,8 @@ license = "Apache-2.0"
 spindle-core = { path = "crates/spindle-core" }
 spindle-store = { path = "crates/spindle-store" }
 spindle-acp = { path = "crates/spindle-acp" }
+spindle-herdr = { path = "crates/spindle-herdr" }
+spindle-rex = { path = "crates/spindle-rex" }
 spindle-im-feishu = { path = "crates/spindle-im-feishu" }
 spindle-gateway = { path = "crates/spindle-gateway" }
 

@@ -30,12 +30,22 @@ pub fn build_router(gateway: Arc<SpindleGateway>) -> Router {
         .route("/api/v1/sessions/{id}/approve", post(approve))
         .route("/api/v1/sessions/{id}/context", get(context))
         .route("/api/v1/sessions/{id}/close", post(close))
+        .route("/api/v1/internal/hooks/{id}", post(ingest_hook))
         .route("/api/v1/events", get(events))
         .with_state(gateway)
 }
 
-async fn health() -> Json<Value> {
-    Json(json!({"ok":true,"service":"spindle"}))
+async fn health(State(gateway): Gateway) -> Json<Value> {
+    Json(json!({"ok":true,"service":"spindle","runtimes":gateway.runtime_kinds()}))
+}
+
+async fn ingest_hook(
+    State(gateway): Gateway,
+    Path(id): Path<SessionId>,
+    Json(event): Json<RuntimeHookEvent>,
+) -> ApiResult<Json<Value>> {
+    gateway.ingest_hook_event(&id, event).await?;
+    Ok(Json(json!({"ok":true})))
 }
 
 pub(crate) fn public_message(error: &SpindleError) -> &str {

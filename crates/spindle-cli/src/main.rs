@@ -4,10 +4,13 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use spindle_acp::AcpRuntime;
-use spindle_core::{Actor, ActorKind, EventKind, ThreadTarget};
+use spindle_core::{Actor, ActorKind, AgentRuntime, EventKind, ThreadTarget};
 use spindle_gateway::{SpindleGateway, build_router};
+use spindle_herdr::HerdrRuntime;
 use spindle_im_feishu::FeishuTransport;
+use spindle_rex::RexRuntime;
 use spindle_store::SqliteStore;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -35,7 +38,7 @@ enum Commands {
     },
     /// Check daemon health.
     Status,
-    /// Spawn a worker session bound to a new IM thread.
+    /// Spawn or attach a worker session bound to a new IM thread.
     Spawn {
         #[arg(long)]
         title: String,
@@ -49,6 +52,15 @@ enum Commands {
         collaborators: Vec<String>,
         #[arg(long)]
         p2p_chat_id: Option<String>,
+        /// Runtime backend: `acp`, `herdr`, or `rex`.
+        #[arg(long)]
+        runtime: Option<String>,
+        /// Attach an existing herdr terminal or rex block instead of spawning a new command.
+        #[arg(long)]
+        attach_ref: Option<String>,
+        /// Enable opt-in temporary session-scoped hooks (defaults to false).
+        #[arg(long)]
+        enable_hooks: bool,
         #[arg(long)]
         prompt: Option<String>,
         #[arg(long)]
@@ -145,6 +157,9 @@ async fn main() -> Result<()> {
             owner_open_id,
             collaborators,
             p2p_chat_id,
+            runtime,
+            attach_ref,
+            enable_hooks,
             prompt,
             command,
             args,
@@ -171,6 +186,9 @@ async fn main() -> Result<()> {
                 "title": title,
                 "target": target,
                 "cwd": cwd,
+                "runtime": runtime,
+                "attach_ref": attach_ref,
+                "enable_hooks": enable_hooks,
                 "command": command,
                 "args": args,
                 "model": model,
@@ -304,9 +322,24 @@ async fn run_daemon(
 ) -> Result<()> {
     let cfg = config::load_daemon_config(listen, db_override, env_file)?;
     let store = Arc::new(SqliteStore::open(&cfg.db_path)?);
-    let runtime = Arc::new(AcpRuntime::new());
+    let mut runtimes: HashMap<String, Arc<dyn AgentRuntime>> = HashMap::new();
+    runtimes.insert("acp".into(), Arc::new(AcpRuntime::new()));
+    let mut herdr = HerdrRuntime::new().with_bin(cfg.hc_bin);
+    if let Some(session) = cfg.hc_session {
+        herdr = herdr.with_session(session);
+    }
+    runtimes.insert("herdr".into(), Arc::new(herdr));
+    runtimes.insert(
+        "rex".into(),
+        Arc::new(
+            RexRuntime::new()
+                .with_bin(cfg.rex_bin)
+                .with_default_session(cfg.rex_session),
+        ),
+    );
     let im = Arc::new(FeishuTransport::new(cfg.feishu)?);
-    let gateway = SpindleGateway::new(store, runtime, im, cfg.gateway);
+    let gateway =
+        SpindleGateway::with_runtimes(store, cfg.default_runtime, runtimes, im, cfg.gateway);
     gateway
         .start()
         .await

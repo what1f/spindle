@@ -35,7 +35,8 @@ pub struct SpindleGateway {
     dedicated_group: Mutex<()>,
     publish: Mutex<()>,
     store: Arc<dyn SpindleStore>,
-    runtime: Arc<dyn AgentRuntime>,
+    default_runtime: String,
+    runtimes: HashMap<String, Arc<dyn AgentRuntime>>,
     im: Arc<dyn ImTransport>,
     config: GatewayConfig,
     events_tx: broadcast::Sender<SpindleEvent>,
@@ -48,10 +49,24 @@ impl SpindleGateway {
         im: Arc<dyn ImTransport>,
         config: GatewayConfig,
     ) -> Arc<Self> {
+        let default_kind = runtime.kind().to_owned();
+        let mut runtimes = HashMap::new();
+        runtimes.insert(default_kind.clone(), runtime);
+        Self::with_runtimes(store, default_kind, runtimes, im, config)
+    }
+
+    pub fn with_runtimes(
+        store: Arc<dyn SpindleStore>,
+        default_runtime: impl Into<String>,
+        runtimes: HashMap<String, Arc<dyn AgentRuntime>>,
+        im: Arc<dyn ImTransport>,
+        config: GatewayConfig,
+    ) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(1024);
         Arc::new(Self {
             store,
-            runtime,
+            default_runtime: default_runtime.into(),
+            runtimes,
             im,
             config,
             events_tx,
@@ -72,7 +87,15 @@ impl SpindleGateway {
     }
 
     pub fn runtime(&self) -> &Arc<dyn AgentRuntime> {
-        &self.runtime
+        self.runtimes
+            .get(&self.default_runtime)
+            .expect("default runtime registered")
+    }
+
+    pub fn runtime_kinds(&self) -> Vec<String> {
+        let mut kinds: Vec<String> = self.runtimes.keys().cloned().collect();
+        kinds.sort();
+        kinds
     }
 
     pub fn im(&self) -> &Arc<dyn ImTransport> {
@@ -230,41 +253,86 @@ impl SpindleGateway {
         self: &Arc<Self>,
         mut req: SpawnRequest,
     ) -> SpindleResult<SessionRecord> {
+        let runtime_name = req
+            .runtime
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.default_runtime.as_str());
+        let runtime = self.runtimes.get(runtime_name).cloned().ok_or_else(|| {
+            SpindleError::InvalidInput(format!("Unknown runtime '{runtime_name}'"))
+        })?;
         let bot = self.bot().await?;
         let id = SessionId::new();
         req.prompt = req.prompt.filter(|p| !p.trim().is_empty());
         let thread = self.create_thread(&req, &id).await?;
-        let args = if req.command.is_none() && req.args.is_empty() {
+        let is_default_acp = runtime.kind() == "acp";
+        let args = if req.command.is_none() && req.args.is_empty() && is_default_acp {
             self.config.default_agent_args.clone()
         } else {
             req.args
         };
-        let command = req
-            .command
-            .unwrap_or_else(|| self.config.default_agent_command.clone());
+        let command = req.command.unwrap_or_else(|| {
+            if is_default_acp {
+                self.config.default_agent_command.clone()
+            } else {
+                String::new()
+            }
+        });
+        let hook_endpoint = if req.enable_hooks {
+            self.config
+                .hook_base_url
+                .as_deref()
+                .map(|base| format!("{}/api/v1/internal/hooks/{id}", base.trim_end_matches('/')))
+        } else {
+            None
+        };
         let spec = SpawnAgentSpec {
             session_id: id.clone(),
             command: command.clone(),
             args,
             cwd: req.cwd.clone(),
             env: req.env,
-            model: req.model.or_else(|| self.config.default_model.clone()),
+            model: req.model.or_else(|| {
+                if is_default_acp {
+                    self.config.default_model.clone()
+                } else {
+                    None
+                }
+            }),
+            attach_ref: req.attach_ref.clone(),
+            enable_hooks: req.enable_hooks,
+            hook_endpoint,
         };
         let (tx, rx) = mpsc::unbounded_channel();
-        let handle = self.runtime.spawn(spec, tx).await?;
+        let handle = runtime.spawn(spec, tx).await?;
+        let runtime_meta = handle.metadata();
+        let metadata = match (req.metadata, runtime_meta) {
+            (Value::Null, rt) => rt,
+            (user, Value::Null) => user,
+            (Value::Object(mut user), Value::Object(rt)) => {
+                user.insert("runtime".into(), Value::Object(rt));
+                Value::Object(user)
+            }
+            (user, rt) => json!({ "user": user, "runtime": rt }),
+        };
         let now = Utc::now();
         let session = SessionRecord {
             id: id.clone(),
             title: req.title,
-            runtime_kind: self.runtime.kind().into(),
-            agent_command: command,
+            runtime_kind: runtime.kind().into(),
+            agent_command: if command.is_empty() {
+                req.attach_ref.unwrap_or_else(|| runtime.kind().into())
+            } else {
+                command
+            },
             cwd: req.cwd,
             state: SessionState::Idle,
             thread,
             worker_bot_id: bot.bot_id.clone(),
             worker_bot_name: bot.bot_name.clone(),
             watch_events: req.watch_events,
-            metadata: req.metadata,
+            metadata,
             created_at: now,
             updated_at: now,
         };
@@ -461,6 +529,18 @@ impl SpindleGateway {
 
     pub async fn get_session(&self, id: &SessionId) -> SpindleResult<Option<SessionRecord>> {
         self.store.get_session(id).await
+    }
+
+    pub async fn ingest_hook_event(
+        &self,
+        session_id: &SessionId,
+        event: RuntimeHookEvent,
+    ) -> SpindleResult<()> {
+        let Some(live) = self.live(session_id).await else {
+            return Err(SpindleError::NotFound("Session not found".into()));
+        };
+        let handle = live.lock().await.handle.clone();
+        handle.ingest_hook_event(event).await
     }
 
     pub async fn close_session(self: &Arc<Self>, req: CloseRequest) -> SpindleResult<()> {
