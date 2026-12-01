@@ -124,9 +124,7 @@ pub type EventSeq = u64;
 pub enum ImPlatform {
     Feishu,
     Slack,
-    Telegram,
     Discord,
-    Plugin,
     Mock,
 }
 
@@ -135,10 +133,22 @@ impl fmt::Display for ImPlatform {
         match self {
             Self::Feishu => f.write_str("feishu"),
             Self::Slack => f.write_str("slack"),
-            Self::Telegram => f.write_str("telegram"),
             Self::Discord => f.write_str("discord"),
-            Self::Plugin => f.write_str("plugin"),
             Self::Mock => f.write_str("mock"),
+        }
+    }
+}
+
+impl std::str::FromStr for ImPlatform {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "feishu" | "lark" => Ok(Self::Feishu),
+            "slack" => Ok(Self::Slack),
+            "discord" => Ok(Self::Discord),
+            "mock" => Ok(Self::Mock),
+            other => Err(format!("unknown IM platform: {other}")),
         }
     }
 }

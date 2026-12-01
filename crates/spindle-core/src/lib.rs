@@ -15,8 +15,8 @@ pub use im::{
 };
 pub use model::{
     Actor, ActorKind, AgentPreset, ApprovalDecision, ApprovalOption, ApprovalRecord,
-    ApprovalStatus, ContextEntry, ContextEntryKind, CopyOverrides, EventKind, EventQuery,
-    ImPluginConfig, Mention, NewContextEntry, QuestionAnswer, QuestionOption, SessionRecord,
+    ApprovalStatus, Attachment, ContextEntry, ContextEntryKind, CopyOverrides, EventKind,
+    EventQuery, Mention, NewContextEntry, QuestionAnswer, QuestionOption, SessionRecord,
     SessionState, SpindleEvent, ThreadRef, ThreadTarget,
 };
 pub use runtime::{

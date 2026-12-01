@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use spindle_core::{BotIdentity, CopyOverrides, InboundImEvent, SpindleError, SpindleResult};
 use tokio::{
     net::TcpStream,
-    sync::mpsc::UnboundedSender,
+    sync::mpsc::{self, UnboundedSender},
     task::JoinHandle,
     time::{Instant, sleep, sleep_until, timeout},
 };
@@ -203,7 +203,7 @@ impl Connection {
         &mut self,
         bot: &BotIdentity,
         copy: &CopyOverrides,
-        tx: &UnboundedSender<InboundImEvent>,
+        tx: &UnboundedSender<inbound::PendingEvent>,
         recent: &mut VecDeque<String>,
     ) -> SpindleResult<()> {
         let mut fragments = Fragments::default();
@@ -257,10 +257,10 @@ impl Connection {
             let payload = frame.payload.take().unwrap_or_default();
             if matches!(frame.header("type"), Some("event" | "card"))
                 && let Some(body) = fragments.collect(&frame, payload)?
-                && let Some(event) = inbound::event(&body, bot)
+                && let Some(pending) = inbound::event(&body, bot)
             {
                 let mut deliver = true;
-                match &event {
+                match &pending.event {
                     InboundImEvent::ThreadMessage { message_id, .. } => {
                         deliver = !recent.contains(message_id);
                         if deliver {
@@ -276,7 +276,7 @@ impl Connection {
                             json!(STANDARD.encode(cardkit::submitted(copy).to_string()));
                     }
                 }
-                if deliver && tx.send(event).is_err() {
+                if deliver && tx.send(pending).is_err() {
                     return Ok(());
                 }
             }
@@ -294,6 +294,15 @@ pub(crate) async fn start(
 ) -> SpindleResult<JoinHandle<()>> {
     let connection = Connection::connect(&client).await?;
     Ok(tokio::spawn(async move {
+        // Keep callbacks and heartbeats responsive while delivering messages in arrival order.
+        let (queue, mut events) = mpsc::unbounded_channel::<inbound::PendingEvent>();
+        let dispatch = async {
+            while let Some(event) = events.recv().await {
+                if tx.send(event.resolve(&client).await).is_err() {
+                    break;
+                }
+            }
+        };
         let run = async {
             let mut recent = VecDeque::with_capacity(512);
             let mut current = Ok(connection);
@@ -302,7 +311,7 @@ pub(crate) async fn start(
                 match current {
                     Ok(mut conn) => {
                         let since = Instant::now();
-                        match conn.listen(&bot, client.copy(), &tx, &mut recent).await {
+                        match conn.listen(&bot, client.copy(), &queue, &mut recent).await {
                             Ok(()) => break,
                             Err(e) => tracing::warn!(error = %e, "Feishu connection interrupted"),
                         }
@@ -317,6 +326,6 @@ pub(crate) async fn start(
                 current = Connection::connect(&client).await;
             }
         };
-        tokio::select! { _ = tx.closed() => {}, _ = run => {} }
+        tokio::select! { _ = tx.closed() => {}, _ = run => {}, _ = dispatch => {} }
     }))
 }

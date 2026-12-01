@@ -17,6 +17,19 @@ pub trait SpindleStore: Send + Sync {
 
     async fn update_session_state(&self, id: &SessionId, state: SessionState) -> SpindleResult<()>;
 
+    /// Persist the latest context entry ID delivered to the worker agent.
+    async fn update_session_last_seen(
+        &self,
+        id: &SessionId,
+        entry_id: EntryId,
+    ) -> SpindleResult<()>;
+
+    /// Cancel all pending approvals for a session (e.g. during daemon restart reconciliation).
+    async fn cancel_pending_approvals(
+        &self,
+        session_id: &SessionId,
+    ) -> SpindleResult<Vec<ApprovalId>>;
+
     /// Find an active/historical session bound to a given platform thread/root message.
     async fn find_session_by_thread(
         &self,

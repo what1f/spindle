@@ -1,22 +1,37 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use spindle_core::{AgentPreset, CopyOverrides, ImPluginConfig, ThreadTarget};
+use spindle_core::{AgentPreset, CopyOverrides, ImPlatform, ThreadTarget};
 use spindle_gateway::GatewayConfig;
+use spindle_im_discord::DiscordConfig;
 use spindle_im_feishu::FeishuConfig;
+use spindle_im_slack::SlackConfig;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
 pub enum ImBackendConfig {
     Feishu(Box<FeishuConfig>),
-    Plugin(ImPluginConfig),
+    Slack(Box<SlackConfig>),
+    Discord(Box<DiscordConfig>),
+}
+
+impl ImBackendConfig {
+    pub fn platform(&self) -> ImPlatform {
+        match self {
+            Self::Feishu(_) => ImPlatform::Feishu,
+            Self::Slack(_) => ImPlatform::Slack,
+            Self::Discord(_) => ImPlatform::Discord,
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct DaemonConfig {
     pub listen: String,
     pub db_path: PathBuf,
-    pub im: ImBackendConfig,
+    pub pid_path: PathBuf,
+    pub ims: Vec<ImBackendConfig>,
+    pub default_platform: ImPlatform,
     pub gateway: GatewayConfig,
     pub default_runtime: String,
     pub hc_bin: String,
@@ -46,6 +61,8 @@ struct FileConfig {
 #[derive(Debug, Default, Deserialize)]
 struct ImSection {
     #[serde(default)]
+    default: Option<ImPlatform>,
+    #[serde(default)]
     default_owner_open_id: Option<String>,
     #[serde(default)]
     default_chat_id: Option<String>,
@@ -56,7 +73,43 @@ struct ImSection {
     #[serde(default)]
     locale: Option<String>,
     #[serde(default)]
-    plugin: Option<ImPluginConfig>,
+    attachment_dir: Option<PathBuf>,
+    #[serde(default)]
+    feishu: FeishuSection,
+    #[serde(default)]
+    slack: SlackSection,
+    #[serde(default)]
+    discord: DiscordSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FeishuSection {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    base_url: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SlackSection {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    api_base_url: Option<String>,
+    #[serde(default)]
+    default_channel_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DiscordSection {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    api_base_url: Option<String>,
+    #[serde(default)]
+    gateway_url: Option<String>,
+    #[serde(default)]
+    default_channel_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -93,6 +146,14 @@ pub fn default_env_file() -> PathBuf {
 
 pub fn default_db_path() -> PathBuf {
     default_config_dir().join("spindle.db")
+}
+
+pub fn default_pid_path() -> PathBuf {
+    default_config_dir().join("daemon.pid")
+}
+
+pub fn default_attachment_dir() -> PathBuf {
+    default_config_dir().join("attachments")
 }
 
 pub fn load_env_file(path: &Path) -> Result<HashMap<String, String>> {
@@ -148,18 +209,126 @@ pub fn load_daemon_config(
         file_cfg.copy.locale = file_cfg.im.locale.clone();
     }
 
-    let im = if let Some(plugin) = file_cfg.im.plugin {
-        ImBackendConfig::Plugin(plugin)
-    } else {
-        let app_id = resolve(&file_env, "SPINDLE_WORKER_APP_ID")
-            .ok_or_else(|| anyhow::anyhow!("SPINDLE_WORKER_APP_ID is required"))?;
-        let app_secret = resolve(&file_env, "SPINDLE_WORKER_APP_SECRET")
+    let attachment_dir = file_cfg
+        .im
+        .attachment_dir
+        .clone()
+        .or_else(|| resolve(&file_env, "SPINDLE_ATTACHMENT_DIR").map(PathBuf::from))
+        .unwrap_or_else(default_attachment_dir);
+    std::fs::create_dir_all(&attachment_dir)
+        .with_context(|| format!("failed to create directory {}", attachment_dir.display()))?;
+
+    let mut ims = Vec::new();
+
+    // Feishu
+    let feishu_id = resolve(&file_env, "SPINDLE_WORKER_APP_ID");
+    let feishu_secret = resolve(&file_env, "SPINDLE_WORKER_APP_SECRET");
+    let feishu_enabled = match file_cfg.im.feishu.enabled {
+        Some(flag) => flag,
+        None => feishu_id.is_some() && feishu_secret.is_some(),
+    };
+    if feishu_enabled {
+        let app_id =
+            feishu_id.ok_or_else(|| anyhow::anyhow!("SPINDLE_WORKER_APP_ID is required"))?;
+        let app_secret = feishu_secret
             .ok_or_else(|| anyhow::anyhow!("SPINDLE_WORKER_APP_SECRET is required"))?;
         let mut feishu = FeishuConfig::new(app_id, app_secret).with_copy(file_cfg.copy.clone());
-        if let Some(base_url) = resolve(&file_env, "SPINDLE_FEISHU_BASE_URL") {
+        feishu.attachment_dir = Some(attachment_dir.clone());
+        if let Some(base_url) = file_cfg
+            .im
+            .feishu
+            .base_url
+            .clone()
+            .or_else(|| resolve(&file_env, "SPINDLE_FEISHU_BASE_URL"))
+        {
             feishu.base_url = base_url;
         }
-        ImBackendConfig::Feishu(Box::new(feishu))
+        ims.push(ImBackendConfig::Feishu(Box::new(feishu)));
+    }
+
+    // Slack
+    let slack_bot = resolve(&file_env, "SPINDLE_SLACK_BOT_TOKEN");
+    let slack_app = resolve(&file_env, "SPINDLE_SLACK_APP_TOKEN");
+    let slack_enabled = match file_cfg.im.slack.enabled {
+        Some(flag) => flag,
+        None => slack_bot.is_some() && slack_app.is_some(),
+    };
+    if slack_enabled {
+        let bot_token =
+            slack_bot.ok_or_else(|| anyhow::anyhow!("SPINDLE_SLACK_BOT_TOKEN is required"))?;
+        let app_token =
+            slack_app.ok_or_else(|| anyhow::anyhow!("SPINDLE_SLACK_APP_TOKEN is required"))?;
+        let slack = SlackConfig {
+            bot_token,
+            app_token,
+            api_base_url: file_cfg
+                .im
+                .slack
+                .api_base_url
+                .clone()
+                .or_else(|| resolve(&file_env, "SPINDLE_SLACK_API_BASE_URL")),
+            attachment_dir: Some(attachment_dir.clone()),
+            default_channel_id: file_cfg
+                .im
+                .slack
+                .default_channel_id
+                .clone()
+                .or_else(|| resolve(&file_env, "SPINDLE_SLACK_CHANNEL_ID")),
+            copy: file_cfg.copy.clone(),
+        };
+        ims.push(ImBackendConfig::Slack(Box::new(slack)));
+    }
+
+    // Discord
+    let discord_bot = resolve(&file_env, "SPINDLE_DISCORD_BOT_TOKEN");
+    let discord_enabled = match file_cfg.im.discord.enabled {
+        Some(flag) => flag,
+        None => discord_bot.is_some(),
+    };
+    if discord_enabled {
+        let bot_token =
+            discord_bot.ok_or_else(|| anyhow::anyhow!("SPINDLE_DISCORD_BOT_TOKEN is required"))?;
+        let discord = DiscordConfig {
+            bot_token,
+            api_base_url: file_cfg
+                .im
+                .discord
+                .api_base_url
+                .clone()
+                .or_else(|| resolve(&file_env, "SPINDLE_DISCORD_API_BASE_URL")),
+            gateway_url: file_cfg
+                .im
+                .discord
+                .gateway_url
+                .clone()
+                .or_else(|| resolve(&file_env, "SPINDLE_DISCORD_GATEWAY_URL")),
+            attachment_dir: Some(attachment_dir.clone()),
+            default_channel_id: file_cfg
+                .im
+                .discord
+                .default_channel_id
+                .clone()
+                .or_else(|| resolve(&file_env, "SPINDLE_DISCORD_CHANNEL_ID")),
+            copy: file_cfg.copy.clone(),
+        };
+        ims.push(ImBackendConfig::Discord(Box::new(discord)));
+    }
+
+    if ims.is_empty() {
+        bail!(
+            "no IM backend configured; set credentials in {} or env (SPINDLE_WORKER_APP_ID/SECRET, SPINDLE_SLACK_BOT_TOKEN/APP_TOKEN, or SPINDLE_DISCORD_BOT_TOKEN)",
+            env_path.display()
+        );
+    }
+
+    let default_platform = match file_cfg.im.default {
+        Some(platform) => {
+            if !ims.iter().any(|im| im.platform() == platform) {
+                bail!("configured default IM platform '{platform}' is not enabled");
+            }
+            platform
+        }
+        None => ims[0].platform(),
     };
 
     let db_path = db_override
@@ -189,6 +358,7 @@ pub fn load_daemon_config(
     let mut gateway = GatewayConfig {
         agents: file_cfg.agents,
         default_agent: file_cfg.default_agent,
+        default_platform: Some(default_platform),
         default_target,
         copy: file_cfg.copy,
         ..GatewayConfig::default()
@@ -198,47 +368,46 @@ pub fn load_daemon_config(
         gateway.default_agent_command = cmd;
     }
     if let Some(args) = resolve(&file_env, "SPINDLE_DEFAULT_AGENT_ARGS") {
-        let parsed: Vec<String> = args.split_whitespace().map(str::to_owned).collect();
-        if !parsed.is_empty() {
-            gateway.default_agent_args = parsed;
-        }
-    } else {
-        gateway.default_agent_args = vec![
-            "acp".into(),
-            "--provider".into(),
-            "openai-codex".into(),
-            "--model".into(),
-            "gpt-6-luna".into(),
-        ];
+        gateway.default_agent_args = args.split_whitespace().map(str::to_owned).collect();
     }
     if let Some(model) = resolve(&file_env, "SPINDLE_DEFAULT_MODEL") {
         gateway.default_model = Some(model);
-    }
-
-    if listen.trim().is_empty() {
-        bail!("listen address must not be empty");
     }
     gateway.hook_base_url = Some(format!("http://{listen}"));
 
     let default_runtime = resolve(&file_env, "SPINDLE_DEFAULT_RUNTIME")
         .or(file_cfg.default_runtime)
         .unwrap_or_else(|| "acp".into());
-    let hc_bin = resolve(&file_env, "SPINDLE_HC_BIN")
-        .or(file_cfg.herdr.bin)
+    if !matches!(default_runtime.as_str(), "acp" | "herdr" | "rex") {
+        bail!("unsupported default_runtime '{default_runtime}'; expected acp, herdr, or rex");
+    }
+
+    let hc_bin = file_cfg
+        .herdr
+        .bin
+        .or_else(|| resolve(&file_env, "SPINDLE_HC_BIN"))
         .unwrap_or_else(|| "hc".into());
-    let hc_session = resolve(&file_env, "SPINDLE_HC_SESSION").or(file_cfg.herdr.session);
-    let rex_bin = resolve(&file_env, "SPINDLE_REX_BIN")
-        .or(file_cfg.rex.bin)
+    let hc_session = file_cfg
+        .herdr
+        .session
+        .or_else(|| resolve(&file_env, "SPINDLE_HC_SESSION"));
+    let rex_bin = file_cfg
+        .rex
+        .bin
+        .or_else(|| resolve(&file_env, "SPINDLE_REX_BIN"))
         .unwrap_or_else(|| "rex".into());
-    let rex_session = resolve(&file_env, "SPINDLE_REX_SESSION")
-        .or(file_cfg.rex.session)
-        .or_else(|| std::env::var("REX_SESSION").ok().filter(|v| !v.is_empty()))
+    let rex_session = file_cfg
+        .rex
+        .session
+        .or_else(|| resolve(&file_env, "REX_SESSION"))
         .unwrap_or_else(|| "spindle".into());
 
     Ok(DaemonConfig {
         listen,
         db_path,
-        im,
+        pid_path: default_pid_path(),
+        ims,
+        default_platform,
         gateway,
         default_runtime,
         hc_bin,

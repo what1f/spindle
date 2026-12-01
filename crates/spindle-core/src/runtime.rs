@@ -24,6 +24,9 @@ pub struct SpawnAgentSpec {
     /// - `rex`: `<session>:<block_id>` or `<block_id>` (uses active `REX_SESSION`)
     #[serde(default)]
     pub attach_ref: Option<String>,
+    /// If true, closing this session detaches without terminating the underlying terminal.
+    #[serde(default)]
+    pub preserve_on_close: bool,
     /// Opt-in temporary session-scoped hook enhancement (never mutates global agent configs).
     /// Must remain false by default; base capabilities work without hooks.
     #[serde(default)]
@@ -153,6 +156,11 @@ pub trait AgentSessionHandle: Send + Sync {
     /// Optional hook callback ingestion when `enable_hooks` is enabled.
     async fn ingest_hook_event(&self, _event: RuntimeHookEvent) -> SpindleResult<()> {
         Ok(())
+    }
+
+    /// Optional persistent handle reference (`herdr` addr / `rex` session:block) for restart recovery.
+    fn runtime_ref(&self) -> Option<String> {
+        None
     }
 
     /// Optional runtime metadata (e.g. remote ACP session_id, hc address, rex block_id).

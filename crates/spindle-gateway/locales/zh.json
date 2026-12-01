@@ -11,5 +11,11 @@
   "missing_target": "请选择会话目标",
   "inactive_question": "问题已结束",
   "invalid_answer": "请检查你的回答",
-  "interaction_closed": "会话已关闭"
+  "interaction_closed": "会话已关闭",
+  "unavailable_platform": "此消息平台不可用",
+  "invalid_attachment": "请选择已有文件",
+  "missing_runtime": "请至少选择一种运行方式",
+  "duplicate_runtime": "请勿重复选择同一种运行方式",
+  "missing_platform": "请至少选择一个消息平台",
+  "duplicate_platform": "请勿重复选择同一消息平台"
 }

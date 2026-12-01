@@ -4,7 +4,7 @@ mod client;
 mod inbound;
 mod ws;
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
 use client::{Client, field, required};
@@ -16,13 +16,17 @@ use spindle_core::{
 };
 use tokio::sync::{Mutex, mpsc};
 
-#[derive(Clone)]
+#[derive(Clone, serde::Deserialize)]
 pub struct FeishuConfig {
     pub app_id: String,
     pub app_secret: String,
     /// Defaults to https://open.feishu.cn.
+    #[serde(default = "default_base_url")]
     pub base_url: String,
+    #[serde(default)]
     pub copy: CopyOverrides,
+    #[serde(default)]
+    pub attachment_dir: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for FeishuConfig {
@@ -33,13 +37,24 @@ impl std::fmt::Debug for FeishuConfig {
     }
 }
 
+fn default_base_url() -> String {
+    "https://open.feishu.cn".into()
+}
+
+impl Default for FeishuConfig {
+    fn default() -> Self {
+        Self::new("", "")
+    }
+}
+
 impl FeishuConfig {
     pub fn new(app_id: impl Into<String>, app_secret: impl Into<String>) -> Self {
         Self {
             app_id: app_id.into(),
             app_secret: app_secret.into(),
-            base_url: "https://open.feishu.cn".into(),
+            base_url: default_base_url(),
             copy: CopyOverrides::default(),
+            attachment_dir: None,
         }
     }
 
@@ -163,6 +178,20 @@ impl ImTransport for FeishuTransport {
         thread: &ThreadRef,
         msg: OutboundMessage,
     ) -> SpindleResult<String> {
+        let mut last_attachment = None;
+        for attachment in &msg.attachments {
+            last_attachment = Some(
+                self.client
+                    .reply_attachment(&thread.root_message_id, attachment)
+                    .await?,
+            );
+        }
+        if msg.text.is_empty()
+            && let Some(id) = last_attachment
+        {
+            return Ok(id);
+        }
+
         let mut lines = Vec::new();
         if let Some(label) = msg.author_label.filter(|s| !s.trim().is_empty()) {
             lines.push(format!("[{label}]"));
@@ -226,6 +255,7 @@ impl ImTransport for FeishuTransport {
 
     async fn update_approval_card(
         &self,
+        _thread: &ThreadRef,
         message_id: &str,
         title: &str,
         resolution_markdown: &str,
@@ -251,6 +281,7 @@ impl ImTransport for FeishuTransport {
 
     async fn update_question_card(
         &self,
+        _thread: &ThreadRef,
         message_id: &str,
         title: &str,
         resolution_markdown: &str,

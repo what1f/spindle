@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use spindle_core::{
-    Actor, AgentPreset, ApprovalId, CopyOverrides, EntryId, EventKind, Mention, QuestionId,
-    QuestionOption, SessionId, ThreadTarget,
+    Actor, AgentPreset, ApprovalId, Attachment, CopyOverrides, EntryId, EventKind, ImPlatform,
+    Mention, QuestionId, QuestionOption, SessionId, ThreadTarget,
 };
 use std::collections::BTreeMap;
 
@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 pub struct GatewayConfig {
     pub agents: BTreeMap<String, AgentPreset>,
     pub default_agent: Option<String>,
+    pub default_platform: Option<ImPlatform>,
     pub default_target: Option<ThreadTarget>,
     pub copy: CopyOverrides,
     pub default_agent_command: String,
@@ -25,6 +26,7 @@ impl Default for GatewayConfig {
         Self {
             agents: BTreeMap::new(),
             default_agent: None,
+            default_platform: None,
             default_target: None,
             copy: CopyOverrides::default(),
             default_agent_command: "jimu".into(),
@@ -37,6 +39,8 @@ impl Default for GatewayConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpawnRequest {
+    #[serde(default)]
+    pub platform: Option<ImPlatform>,
     pub agent: Option<String>,
     pub title: Option<String>,
     pub target: Option<ThreadTarget>,
@@ -75,6 +79,8 @@ pub struct PostRequest {
     pub session_id: SessionId,
     pub text: String,
     #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    #[serde(default)]
     pub sender: Option<Actor>,
     #[serde(default)]
     pub mentions: Vec<Mention>,
@@ -83,6 +89,62 @@ pub struct PostRequest {
     pub mention_worker: bool,
     #[serde(default)]
     pub interrupt: bool,
+}
+
+/// HTTP and MCP also accept local paths in the attachment array.
+#[derive(Deserialize)]
+pub(crate) struct PostInput {
+    #[serde(default)]
+    attachments: Vec<AttachmentInput>,
+    #[serde(flatten)]
+    request: PostRequest,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AttachmentInput {
+    Path(std::path::PathBuf),
+    File(Attachment),
+}
+
+impl PostInput {
+    pub(crate) async fn into_request(
+        self,
+        locale: Option<&str>,
+    ) -> spindle_core::SpindleResult<PostRequest> {
+        let mut request = self.request;
+        let invalid = || {
+            spindle_core::SpindleError::InvalidInput(
+                crate::copy::text(locale).invalid_attachment.into(),
+            )
+        };
+        for input in self.attachments {
+            let attachment = match input {
+                AttachmentInput::File(file) => file,
+                AttachmentInput::Path(path) => {
+                    let filename = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .ok_or_else(invalid)?
+                        .to_owned();
+                    let path = tokio::fs::canonicalize(path).await.map_err(|_| invalid())?;
+                    let metadata = tokio::fs::metadata(&path).await.map_err(|_| invalid())?;
+                    if !metadata.is_file() {
+                        return Err(invalid());
+                    }
+                    Attachment {
+                        filename,
+                        local_path: path.into_os_string().into_string().map_err(|_| invalid())?,
+                        mime_type: None,
+                        size_bytes: Some(metadata.len()),
+                        im_file_key: None,
+                    }
+                }
+            };
+            request.attachments.push(attachment);
+        }
+        Ok(request)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

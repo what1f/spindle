@@ -16,7 +16,10 @@ impl SpindleGateway {
             options,
             ..
         } = spec.clone();
-        let card = self.im.post_approval_card(&session.thread, spec).await;
+        let card = self
+            .transport(session.thread.platform)?
+            .post_approval_card(&session.thread, spec)
+            .await;
         let message_id = match card {
             Ok(id) => {
                 self.record_outbound(&session.thread, &id).await?;
@@ -131,8 +134,8 @@ impl SpindleGateway {
         };
         let update = match &record.im_message_id {
             Some(id) => {
-                self.im
-                    .update_approval_card(id, &record.title, &resolution)
+                self.transport(active.session.thread.platform)?
+                    .update_approval_card(&active.session.thread, id, &record.title, &resolution)
                     .await
             }
             None => Ok(()),

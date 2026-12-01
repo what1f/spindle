@@ -11,5 +11,11 @@
   "missing_target": "Choose a destination",
   "inactive_question": "This question is closed",
   "invalid_answer": "Check your answer",
-  "interaction_closed": "Session closed"
+  "interaction_closed": "Session closed",
+  "unavailable_platform": "This messaging platform is unavailable",
+  "invalid_attachment": "Choose an existing file",
+  "missing_runtime": "Choose at least one worker runtime",
+  "duplicate_runtime": "Each worker runtime can be selected once",
+  "missing_platform": "Choose at least one messaging platform",
+  "duplicate_platform": "Each messaging platform can be selected once"
 }

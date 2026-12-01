@@ -100,7 +100,7 @@ impl AgentRuntime for RexRuntime {
             return Err(SpindleError::InvalidInput(copy().invalid_env.into()));
         }
         let hooks = HookDir::prepare(&mut spec)?;
-        let owned = spec.attach_ref.is_none();
+        let attached = spec.attach_ref.is_some();
         let (block, events) = if let Some(reference) = &spec.attach_ref {
             let (session, id) = self.attach_target(reference)?;
             let events = self.events(&session)?;
@@ -128,7 +128,8 @@ impl AgentRuntime for RexRuntime {
         let listener = tokio::spawn(session.clone().listen(events));
         Ok(Box::new(RexSessionHandle {
             session,
-            owned,
+            attached,
+            preserve_on_close: spec.preserve_on_close,
             hooks_enabled: hooks.is_some(),
             resources: Mutex::new(Resources {
                 listener,
@@ -173,7 +174,8 @@ impl Drop for Resources {
 
 pub struct RexSessionHandle {
     session: Arc<Session>,
-    owned: bool,
+    attached: bool,
+    preserve_on_close: bool,
     hooks_enabled: bool,
     resources: Mutex<Resources>,
 }
@@ -458,7 +460,7 @@ impl AgentSessionHandle for RexSessionHandle {
         state.reset();
         resources.listener.abort();
         resources.stop_watcher();
-        if self.owned && !state.exited {
+        if !self.preserve_on_close && !state.exited {
             self.session.block.close().await?;
         }
         resources.hooks.take();
@@ -505,8 +507,13 @@ impl AgentSessionHandle for RexSessionHandle {
         Ok(())
     }
 
+    fn runtime_ref(&self) -> Option<String> {
+        let block = &self.session.block;
+        Some(format!("{}:{}", block.session, block.id))
+    }
+
     fn metadata(&self) -> Value {
         json!({"runtime":"rex","session":self.session.block.session,"block_id":self.session.block.id,
-               "attached":!self.owned,"hooks_enabled":self.hooks_enabled})
+               "attached":self.attached,"hooks_enabled":self.hooks_enabled})
     }
 }

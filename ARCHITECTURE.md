@@ -1,60 +1,51 @@
 # Spindle Architecture
 
-Spindle is a standalone local gateway daemon that binds a background coding agent session (Phase 1: ACP v1 such as `jimu acp`; future: Rex / Herdr) 1:1 to an IM thread (Phase 1: Feishu; future: Slack), allowing humans, host bots (e.g. Dora / Meerkat), and the worker agent to collaborate inside the same thread.
+Spindle is a standalone local gateway daemon that binds background coding agent sessions (`acp`, `herdr` / `hc`, `rex`) 1:1 to IM threads (native Rust transports for **Feishu**, **Slack**, and **Discord**), allowing humans, host bots (e.g. Dora / Meerkat), and worker agents to collaborate inside the same thread with a unified SQLite context ledger.
 
 ## Dependency Graph (Strict One-Way DAG)
 
 ```
-                  +--> spindle-store -----+
-                  +--> spindle-acp -------+
-                  +--> spindle-herdr -----+--> spindle-core (pure types, traits & terminal helpers, zero I/O)
-spindle-cli ------+--> spindle-rex -------+
-                  +--> spindle-im-feishu -+
-                  +--> spindle-gateway ---+
+                  +--> spindle-store -------+
+                  +--> spindle-acp ---------+
+                  +--> spindle-herdr -------+--> spindle-core (pure types, traits & helpers, zero I/O)
+spindle-cli ------+--> spindle-rex ---------+
+                  +--> spindle-im-feishu ---+
+                  +--> spindle-im-slack ----+
+                  +--> spindle-im-discord --+
+                  +--> spindle-gateway -----+
 ```
 
 ### Hard Architectural Boundaries
-1. `spindle-core` has **zero** network, database, or subprocess dependencies. It owns all domain models, IDs, events, errors, pure terminal text helpers (`terminal.rs`), and port traits (`SpindleStore`, `AgentRuntime`, `AgentSessionHandle`, `ImTransport`).
-2. `spindle-gateway` depends **only** on `spindle-core` (plus HTTP/MCP framing). It MUST NEVER depend on concrete store, runtime (`acp`/`herdr`/`rex`), or IM crates. All concrete implementations are injected via traits from `spindle-cli` or E2E tests.
-3. `spindle-acp`, `spindle-herdr` (`hc` / `herdr-core`), and `spindle-rex` (`rex`) each implement `AgentRuntime` independently.
-   - `spindle-herdr` and `spindle-rex` provide complete **zero-hook base capabilities** via native event streams (`hc events --json`, `rex events --json`, OSC 7501), screen delta capture, and `attach_ref` for existing terminals.
-   - Temporary session-scoped hooks (`enable_hooks: true`, default `false`) are strictly opt-in enhancements routed through `POST /api/v1/internal/hooks/{session_id}` into `AgentSessionHandle::ingest_hook_event` without mutating global agent config files.
-4. `spindle-im-feishu` implements `ImTransport` for Feishu (independent Worker Bot WebSocket long connection, topic group auto-creation/reuse for P2P targets, `reply_in_thread`, CardKit 2.0 streaming cards, interactive approval buttons, and P2P entry card). It knows nothing about ACP or SQLite.
-5. `spindle-store` implements `SpindleStore` on SQLite (WAL mode). It owns the persistent Source of Truth for sessions, bindings, unified context entries, monotonic event log, approvals, and dedicated Feishu topic groups.
-6. `spindle-cli` is the thin composition root (`spindle` binary): `daemon` (runs Gateway + Feishu WS + ACP runtime + MCP/HTTP server) and thin HTTP CLI subcommands (`spawn`, `post`, `approve`, `context`, `events`, `sessions`, `close`, `status`).
+1. `spindle-core` has **zero** network, database, or subprocess dependencies. It owns all domain models (`SessionRecord`, `Attachment`, `AgentPreset`, `CopyOverrides`), IDs (`ImPlatform::{Feishu, Slack, Discord, Mock}`), events, errors, terminal/transcript parsers (`terminal.rs`, `transcript.rs`), and port traits (`SpindleStore`, `AgentRuntime`, `AgentSessionHandle`, `ImTransport`).
+2. `spindle-gateway` depends **only** on `spindle-core` (plus Axum HTTP/MCP framing). It NEVER depends on concrete store, runtime, or IM crates. All concrete implementations are injected via traits from `spindle-cli` or E2E tests.
+3. Agent runtimes (`spindle-acp`, `spindle-herdr`, `spindle-rex`) implement `AgentRuntime` independently:
+   - `spindle-acp` drives direct ACP v1 stdio child processes (`jimu acp`, `claude-code-acp`) with zero external multiplexer dependency.
+   - `spindle-herdr` and `spindle-rex` host live PTY terminals with full **zero-hook base capabilities** (OSC 7501 status streams, read-only JSONL transcript auto-discovery for `claude`/`codex`/`pi`, screen delta fallback, and `attach_ref` with explicit `preserve_on_close`).
+   - Temporary session-scoped hooks (`hooks = true`, default `false`) are strictly opt-in and never mutate global `~/.claude` or `~/.pi` configs. Claude Code ephemeral hook scripts route `PermissionRequest` and `PreToolUse(AskUserQuestion)` through blocking `POST /api/v1/internal/hooks/{id}/interact` and non-blocking events through `POST /api/v1/internal/hooks/{id}`.
+4. Native IM transports (`spindle-im-feishu`, `spindle-im-slack`, `spindle-im-discord`) each implement `ImTransport` cleanly in Rust with local-first long connections (zero public domain required):
+   - **Feishu**: Protobuf WebSocket long connection, reusable dedicated topic groups for P2P targets, CardKit 2.0 streaming, structured approval & `AskUserQuestion` interactive cards, inbound/outbound image & file attachments, sender display-name caching, and `en_us`/`zh_cn` i18n + `CopyOverrides`.
+   - **Slack**: Socket Mode WebSocket (immediate `envelope_id` ACK) + Slack Web API, native threads/DMs, throttled `chat.update` streaming, Block Kit approval & `AskUserQuestion` interactive actions, and external file upload / private file download.
+   - **Discord**: Gateway v10 WebSocket (heartbeat + resume) + REST v10, channel thread creation + DM entry links, throttled Embed streaming, Action Row / Select Menu / Modal interactive cards, and multipart attachment uploads / CDN downloads.
+5. `spindle-store` implements `SpindleStore` on SQLite (WAL mode) as the persistent Source of Truth for sessions (including `runtime_ref`, `owned_runtime`, and `last_seen_entry_id`), unified context entries, monotonic events, approvals, outbound echo IDs, and dedicated topic groups.
+6. `spindle-cli` is the thin composition root (`spindle` binary): resident multi-IM `daemon` (with PID file lifecycle and macOS `launchd` `service` commands), `init` CLI detector, shorthand preset launcher (`spindle <preset>`), and thin HTTP CLI subcommands.
 
 ## Core Collaboration Semantics
-- **1 Thread = 1 Worker Session**, initiated only by host bots (via MCP) or CLI.
-- **Unified Context Ledger**: Every non-echo message from humans, host bots, or the worker agent, plus tool summaries and approvals, is recorded in `spindle-store` in order.
-- **Natural `@` Triggering in Thread**:
-  - Messages in the thread that `@` the Worker Bot trigger a turn on the attached worker agent (or answer a text-based blocked state).
-  - Messages that do NOT `@` the Worker Bot (e.g., `@human`, `@host_bot`, or side discussion) are persisted into the unified context and emit `MessagePosted` (with mentions), without interrupting the worker.
-  - `spawn` with an initial `prompt` immediately mirrors the task into the thread and starts the first turn.
-  - Echo messages posted by the Worker Bot itself are tracked by `im_message_id` and ignored on inbound WS delivery to guarantee zero loops.
-- **Feishu P2P Support via Dedicated Topic Group**:
-  - Feishu P2P chats do not support native threads. When `spawn` targets a Feishu user (`owner_open_id` / P2P), `spindle-im-feishu` reuses (or creates) a dedicated Feishu topic group (`chat_mode: "topic"`) containing the owner + Worker Bot (+ optional configured collaborator bots), opens the new thread there, and sends a compact entry card with a direct applink to the owner's P2P chat.
-  - When `spawn` targets an existing group `chat_id`, it creates the thread directly inside that group.
-- **Pull & Stream Primitives (No Opinionated Waiting Loops)**:
-  - Every significant state change emits a persisted event with a monotonically increasing `seq: u64`.
-  - Callers specify optional `watch_events` metadata and consume events via basic primitives: `spindle_events` (query `after_seq`, `kinds`, `limit`) or SSE `GET /api/v1/events`. Callers decide whether to poll, block, or subscribe.
-  - Callers fetch thread context on demand via `spindle_context` (`after_entry_id`, `limit`).
+- **1 Thread = 1 Worker Session**, initiated by host bots (via MCP) or CLI.
+- **Multi-IM Routing**: A single `spindle daemon` can run Feishu, Slack, and Discord simultaneously; `spawn` selects the target platform (`platform` or configured default), and all subsequent operations route by `session.thread.platform`.
+- **Natural `@` Triggering + Incremental Unread Context Injection**:
+  - Thread messages without `@worker` are persisted into the unified SQLite context ledger without interrupting the worker.
+  - When a participant subsequently `@worker`s (or posts with `mention_worker: true`), `spindle-gateway` fetches all unread non-worker messages between `last_seen_entry_id` and the triggering message, prepends them as a concise incremental context block (including any inbound attachment paths), and advances `last_seen_entry_id` so prior messages are never duplicated.
+  - When no side discussion occurred, the triggering message is forwarded cleanly with zero wrapper overhead.
+- **Inbound & Outbound Attachments**: Inbound images/files from Feishu, Slack, and Discord are downloaded to `attachment_dir` and passed as local file paths to the worker; outbound `spindle_post` / CLI `--attach` uploads files directly into the thread.
+- **Daemon Restart Self-Healing**: On startup (`reconcile_on_startup`), `spindle-gateway` inspects all non-closed sessions in SQLite: surviving `herdr`/`rex` terminals are automatically reattached via `runtime_ref` (preserving `owned_runtime` semantics), stale pending approvals are cancelled, and dead ACP processes or vanished terminals are cleanly marked `closed` (`reason = "daemon_restarted"`).
+- **Pull & Stream Primitives**: Every state transition emits a persisted monotonic event (`seq: u64`) consumable via `spindle_events` or SSE `GET /api/v1/events`.
 
 ## MCP & HTTP Surfaces
 Single resident daemon listens on local HTTP (default `127.0.0.1:7841`):
-- `POST /mcp`: Streamable HTTP MCP JSON-RPC 2.0 endpoint exposing:
-  - `spindle_spawn`
-  - `spindle_post`
-  - `spindle_approve`
-  - `spindle_context`
-  - `spindle_events`
-  - `spindle_sessions`
-  - `spindle_close`
-- `GET /api/v1/health`
-- `POST /api/v1/sessions` (spawn)
-- `GET /api/v1/sessions`
-- `GET /api/v1/sessions/:id`
-- `POST /api/v1/sessions/:id/post`
-- `POST /api/v1/sessions/:id/approve`
-- `GET /api/v1/sessions/:id/context`
-- `POST /api/v1/sessions/:id/close`
-- `GET /api/v1/events` (JSON query when `Accept: application/json`, SSE stream when `Accept: text/event-stream` or `?stream=1`)
+- `POST /mcp`: Streamable HTTP MCP JSON-RPC 2.0 endpoint exposing `spindle_agents`, `spindle_spawn`, `spindle_post`, `spindle_cancel`, `spindle_approve`, `spindle_ask_user`, `spindle_context`, `spindle_events`, `spindle_sessions`, `spindle_close`.
+- HTTP REST & SSE:
+  - `GET /api/v1/health`, `GET /api/v1/agents`
+  - `POST /api/v1/sessions`, `GET /api/v1/sessions`, `GET /api/v1/sessions/:id`
+  - `POST /api/v1/sessions/:id/post`, `POST /api/v1/sessions/:id/cancel`, `POST /api/v1/sessions/:id/approve`, `POST /api/v1/sessions/:id/ask`, `POST /api/v1/sessions/:id/answer`, `POST /api/v1/sessions/:id/close`
+  - `GET /api/v1/sessions/:id/context`, `GET /api/v1/events` (JSON / SSE)
+  - `POST /api/v1/internal/hooks/:id`, `POST /api/v1/internal/hooks/:id/interact`

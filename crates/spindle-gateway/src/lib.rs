@@ -11,6 +11,6 @@ pub mod mcp;
 
 pub use engine::{
     AnswerQuestionRequest, ApproveRequest, AskUserRequest, CloseRequest, ContextQuery,
-    GatewayConfig, PostRequest, SpawnRequest, SpindleGateway,
+    GatewayConfig, PostRequest, ReconcileReport, SpawnRequest, SpindleGateway,
 };
 pub use http::build_router;

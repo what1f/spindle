@@ -77,6 +77,23 @@ pub struct ThreadRef {
     pub p2p_entry_message_id: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub filename: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    /// Local file path on disk (downloaded inbound file or source outbound file).
+    pub local_path: String,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub im_file_key: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecord {
     pub id: SessionId,
@@ -88,6 +105,15 @@ pub struct SessionRecord {
     pub thread: ThreadRef,
     pub worker_bot_id: String,
     pub worker_bot_name: String,
+    /// Persistent runtime handle reference for restart recovery (`herdr` addr / `rex` session:block).
+    #[serde(default)]
+    pub runtime_ref: Option<String>,
+    /// True if Spindle spawned this agent process; false if attached to an existing terminal.
+    #[serde(default = "default_true")]
+    pub owned_runtime: bool,
+    /// Context ledger entry ID last delivered to the worker agent for incremental context injection.
+    #[serde(default)]
+    pub last_seen_entry_id: EntryId,
     #[serde(default)]
     pub watch_events: Vec<EventKind>,
     #[serde(default)]
@@ -239,17 +265,6 @@ pub struct CopyOverrides {
     pub submitted_toast: Option<String>,
     #[serde(default)]
     pub open_chat_label: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImPluginConfig {
-    pub command: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    #[serde(default)]
-    pub platform: Option<ImPlatform>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

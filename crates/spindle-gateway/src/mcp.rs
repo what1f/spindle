@@ -118,7 +118,13 @@ async fn call(gateway: &Arc<SpindleGateway>, name: &str, input: Value) -> Result
         }
         "spindle_ask_user" => output(gateway.ask_user(args(input)?).await?),
         "spindle_spawn" => output(gateway.spawn_session(args(input)?).await?),
-        "spindle_post" => output(gateway.post_message(args(input)?).await?),
+        "spindle_post" => {
+            let post: PostInput = args(input)?;
+            let req = post
+                .into_request(gateway.config().copy.locale.as_deref())
+                .await?;
+            output(gateway.post_message(req).await?)
+        }
         "spindle_approve" => output(gateway.approve(args(input)?).await?),
         "spindle_context" => output(gateway.get_context(args(input)?).await?),
         "spindle_events" => output(gateway.query_events(args::<EventQuery>(input)?).await?),
@@ -143,6 +149,10 @@ fn tool_schemas() -> Value {
     let actor = json!({"type":"object","properties":{"kind":{"enum":["human","host_bot","worker_agent","system"]},
         "id":string,"name":string},"required":["kind","id","name"]});
     let mention = json!({"type":"object","properties":{"id":string,"name":string,"is_worker":boolean},"required":["id","name"]});
+    let attachments = json!({"type":"array","items":{"oneOf":[string,{"type":"object",
+        "properties":{"filename":string,"local_path":string,"mime_type":{"type":["string","null"]},
+        "size_bytes":{"type":["integer","null"],"minimum":0},"im_file_key":{"type":["string","null"]}},
+        "required":["filename","local_path"]}]}});
     let target = json!({"oneOf":[
         {"type":"object","properties":{"kind":{"const":"group"},"chat_id":string},"required":["kind","chat_id"]},
         {"type":"object","properties":{"kind":{"const":"direct_user"},"owner_open_id":string,
@@ -173,7 +183,7 @@ fn tool_schemas() -> Value {
         tool(
             "spindle_spawn",
             "Start or attach a worker session (acp, herdr, or rex) in a new thread.",
-            json!({"agent":string,"title":string,"target":target,
+            json!({"agent":string,"title":string,"target":target,"platform":{"enum":["feishu","slack","discord","mock"]},
             "cwd":string,"runtime":{"type":"string","enum":["acp","herdr","rex"]},
             "attach_ref":string,"enable_hooks":boolean,
             "command":string,"args":strings,"extra_args":strings,"model":string,"env":{"type":"object","additionalProperties":string},
@@ -184,7 +194,7 @@ fn tool_schemas() -> Value {
             "spindle_post",
             "Post to a thread. Mention the worker to start a turn.",
             json!({"session_id":string,"text":string,
-            "sender":actor,"mentions":{"type":"array","items":mention},"mention_worker":boolean,"interrupt":boolean}),
+            "attachments":attachments,"sender":actor,"mentions":{"type":"array","items":mention},"mention_worker":boolean,"interrupt":boolean}),
             &["session_id", "text"]
         ),
         tool(

@@ -1,19 +1,21 @@
 mod config;
+mod service;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use spindle_acp::AcpRuntime;
 use spindle_core::{
-    Actor, ActorKind, AgentRuntime, EventKind, ImTransport, QuestionOption, ThreadTarget,
+    Actor, ActorKind, AgentRuntime, EventKind, ImPlatform, ImTransport, QuestionOption,
+    ThreadTarget,
 };
 use spindle_gateway::{SpindleGateway, build_router};
 use spindle_herdr::HerdrRuntime;
+use spindle_im_discord::DiscordTransport;
 use spindle_im_feishu::FeishuTransport;
-use spindle_plugin::PluginImTransport;
+use spindle_im_slack::SlackTransport;
 use spindle_rex::RexRuntime;
 use spindle_store::SqliteStore;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -35,6 +37,9 @@ struct SpawnArgs {
     /// Named agent preset defined in config.toml (`[agents.<name>]`).
     #[arg(long)]
     agent: Option<String>,
+    /// Target IM platform (`feishu`, `slack`, `discord`). Defaults to daemon default platform.
+    #[arg(long)]
+    platform: Option<ImPlatform>,
     /// Optional thread title (auto-derived if omitted).
     #[arg(long)]
     title: Option<String>,
@@ -80,10 +85,12 @@ struct SpawnArgs {
 
 #[derive(Debug, clap::Args)]
 struct AttachArgs {
-    /// Existing terminal or block reference (e.g. `t2` or `session:xxx|block:yyy`).
+    /// Existing terminal or block reference (e.g. `t2` or `session:xxx:block:yyy`).
     attach_ref: String,
     /// Optional initial prompt message.
     prompt: Option<String>,
+    #[arg(long)]
+    platform: Option<ImPlatform>,
     #[arg(long)]
     title: Option<String>,
     #[arg(long)]
@@ -101,8 +108,30 @@ struct AttachArgs {
 }
 
 #[derive(Debug, Subcommand)]
+enum ServiceAction {
+    /// Install and start a macOS launchd agent for `spindle daemon`.
+    Install {
+        #[arg(long, default_value = "127.0.0.1:7841")]
+        listen: String,
+    },
+    /// Stop and remove the macOS launchd agent.
+    Uninstall,
+    /// Show daemon PID and launchd status.
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
 enum Commands {
-    /// Start the resident Spindle gateway daemon (Feishu/Plugin IM + ACP/Herdr/Rex + MCP + HTTP/SSE).
+    /// Detect installed agent CLIs and generate ~/.config/spindle/config.toml.
+    Init {
+        /// Overwrite an existing config.toml.
+        #[arg(long)]
+        force: bool,
+        /// Optional output path (defaults to ~/.config/spindle/config.toml).
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// Start the resident Spindle gateway daemon (Feishu/Slack/Discord + ACP/Herdr/Rex + MCP + HTTP/SSE).
     Daemon {
         #[arg(long, default_value = "127.0.0.1:7841")]
         listen: String,
@@ -112,6 +141,13 @@ enum Commands {
         config: Option<PathBuf>,
         #[arg(long)]
         env_file: Option<PathBuf>,
+    },
+    /// Stop the running Spindle daemon recorded in daemon.pid.
+    Stop,
+    /// Manage background service registration (macOS launchd).
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
     },
     /// Check daemon health.
     Status,
@@ -130,6 +166,9 @@ enum Commands {
         /// Interrupt the active turn before sending this message.
         #[arg(long)]
         interrupt: bool,
+        /// Optional local file or image paths to upload with the message.
+        #[arg(long = "attach")]
+        attachments: Vec<String>,
         #[arg(long)]
         sender_name: Option<String>,
         #[arg(long)]
@@ -213,12 +252,19 @@ async fn main() -> Result<()> {
     let http = reqwest::Client::new();
 
     match cli.command {
+        Commands::Init { force, path } => service::run_init(path, force)?,
         Commands::Daemon {
             listen,
             db,
             config,
             env_file,
         } => run_daemon(listen, db, config, env_file).await?,
+        Commands::Stop => service::stop_daemon().await?,
+        Commands::Service { action } => match action {
+            ServiceAction::Install { listen } => service::service_install(&listen)?,
+            ServiceAction::Uninstall => service::service_uninstall()?,
+            ServiceAction::Status => service::service_status()?,
+        },
         Commands::Status => {
             let resp: Value = send_json(http.get(format!("{endpoint}/api/v1/health"))).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -235,6 +281,7 @@ async fn main() -> Result<()> {
             let spawn = SpawnArgs {
                 prompt_pos: attach.prompt,
                 agent: None,
+                platform: attach.platform,
                 title: attach.title,
                 cwd: attach.cwd,
                 chat_id: attach.chat_id,
@@ -275,6 +322,7 @@ async fn main() -> Result<()> {
             text,
             mention_worker,
             interrupt,
+            attachments,
             sender_name,
             sender_id,
         } => {
@@ -285,6 +333,7 @@ async fn main() -> Result<()> {
             });
             let body = json!({
                 "text": text,
+                "attachments": attachments,
                 "sender": sender,
                 "mention_worker": mention_worker,
                 "interrupt": interrupt,
@@ -500,6 +549,7 @@ async fn dispatch_spawn(http: &reqwest::Client, endpoint: &str, spawn: SpawnArgs
     });
 
     let body = json!({
+        "platform": spawn.platform,
         "agent": spawn.agent,
         "title": spawn.title,
         "target": target,
@@ -525,28 +575,48 @@ async fn run_daemon(
     env_file: Option<PathBuf>,
 ) -> Result<()> {
     let cfg = config::load_daemon_config(listen, db_override, config_file, env_file)?;
+    let _pid = service::PidGuard::acquire(cfg.pid_path)?;
     let store = Arc::new(SqliteStore::open(&cfg.db_path)?);
-    let mut runtimes: HashMap<String, Arc<dyn AgentRuntime>> = HashMap::new();
-    runtimes.insert("acp".into(), Arc::new(AcpRuntime::new()));
-    let mut herdr = HerdrRuntime::new().with_bin(cfg.hc_bin);
+
+    let acp: Arc<dyn AgentRuntime> = Arc::new(AcpRuntime::new());
+    let mut herdr_rt = HerdrRuntime::new().with_bin(cfg.hc_bin);
     if let Some(session) = cfg.hc_session {
-        herdr = herdr.with_session(session);
+        herdr_rt = herdr_rt.with_session(session);
     }
-    runtimes.insert("herdr".into(), Arc::new(herdr));
-    runtimes.insert(
-        "rex".into(),
-        Arc::new(
-            RexRuntime::new()
-                .with_bin(cfg.rex_bin)
-                .with_default_session(cfg.rex_session),
-        ),
+    let herdr: Arc<dyn AgentRuntime> = Arc::new(herdr_rt);
+    let rex: Arc<dyn AgentRuntime> = Arc::new(
+        RexRuntime::new()
+            .with_bin(cfg.rex_bin)
+            .with_default_session(cfg.rex_session),
     );
-    let im: Arc<dyn ImTransport> = match cfg.im {
-        config::ImBackendConfig::Feishu(feishu) => Arc::new(FeishuTransport::new(*feishu)?),
-        config::ImBackendConfig::Plugin(plugin) => Arc::new(PluginImTransport::new(plugin)?),
-    };
-    let gateway =
-        SpindleGateway::with_runtimes(store, cfg.default_runtime, runtimes, im, cfg.gateway);
+    let mut runtimes = vec![acp, herdr, rex];
+    if let Some(pos) = runtimes
+        .iter()
+        .position(|r| r.kind() == cfg.default_runtime)
+    {
+        let default_rt = runtimes.remove(pos);
+        runtimes.insert(0, default_rt);
+    }
+
+    let mut transports: Vec<Arc<dyn ImTransport>> = Vec::with_capacity(cfg.ims.len());
+    let mut platform_names = Vec::with_capacity(cfg.ims.len());
+    for im_cfg in cfg.ims {
+        platform_names.push(im_cfg.platform().to_string());
+        let transport: Arc<dyn ImTransport> = match im_cfg {
+            config::ImBackendConfig::Feishu(feishu) => Arc::new(FeishuTransport::new(*feishu)?),
+            config::ImBackendConfig::Slack(slack) => Arc::new(SlackTransport::new(*slack)?),
+            config::ImBackendConfig::Discord(discord) => Arc::new(DiscordTransport::new(*discord)?),
+        };
+        transports.push(transport);
+    }
+
+    let gateway = SpindleGateway::new_multi(
+        store,
+        transports,
+        Some(cfg.default_platform),
+        runtimes,
+        cfg.gateway,
+    )?;
     gateway
         .start()
         .await
@@ -556,7 +626,13 @@ async fn run_daemon(
     let listener = tokio::net::TcpListener::bind(&cfg.listen)
         .await
         .with_context(|| format!("failed to bind {}", cfg.listen))?;
-    tracing::info!(addr = %cfg.listen, db = %cfg.db_path.display(), "spindle daemon listening");
+    tracing::info!(
+        addr = %cfg.listen,
+        db = %cfg.db_path.display(),
+        platforms = %platform_names.join(","),
+        default_platform = %cfg.default_platform,
+        "spindle daemon listening"
+    );
     axum::serve(listener, router)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

@@ -1,0 +1,14 @@
+{
+  "approval": "请求批准",
+  "question": "提问",
+  "allow": "允许",
+  "reject": "拒绝",
+  "submit": "提交",
+  "cancel": "取消",
+  "select": "请选择",
+  "answer": "请输入回答",
+  "done": "✓ 已完成",
+  "failed": "⚠ 失败",
+  "cancelled": "已取消",
+  "closed": "已关闭"
+}

@@ -70,8 +70,8 @@ impl AgentRuntime for HerdrRuntime {
         event_tx: mpsc::UnboundedSender<AgentEvent>,
     ) -> SpindleResult<Box<dyn AgentSessionHandle>> {
         let started_at = SystemTime::now();
-        let owned = spec.attach_ref.is_none();
-        if owned && spec.command.trim().is_empty() {
+        let attached = spec.attach_ref.is_some();
+        if !attached && spec.command.trim().is_empty() {
             return Err(SpindleError::InvalidInput(messages().no_command.into()));
         }
         let hooks = HookDir::prepare(&mut spec)?;
@@ -81,7 +81,7 @@ impl AgentRuntime for HerdrRuntime {
             }
             let terminal = self.get(reference).await?;
             if terminal.state != "live" {
-                return Err(SpindleError::Conflict(messages().closed.into()));
+                return Err(SpindleError::NotFound(messages().closed.into()));
             }
             terminal.address
         } else {
@@ -90,14 +90,14 @@ impl AgentRuntime for HerdrRuntime {
         let (events, mut snapshot) = match self.subscribe(&address).await {
             Ok(subscription) => subscription,
             Err(err) => {
-                if owned {
+                if !attached {
                     self.remove_owned(&address).await?;
                 }
                 return Err(err);
             }
         };
-        if !owned && snapshot.state != "live" {
-            return Err(SpindleError::Conflict(messages().closed.into()));
+        if attached && snapshot.state != "live" {
+            return Err(SpindleError::NotFound(messages().closed.into()));
         }
         let (watch_turn, rx) = watch::channel(None);
         let session = Arc::new(Session {
@@ -107,7 +107,8 @@ impl AgentRuntime for HerdrRuntime {
             started_at,
             address,
             name: snapshot.name.take(),
-            owned,
+            attached,
+            preserve_on_close: spec.preserve_on_close,
             hooks_active: hooks.is_some(),
             state: Mutex::new(State::default()),
             event_tx,
@@ -152,7 +153,8 @@ struct Session {
     started_at: SystemTime,
     address: String,
     name: Option<String>,
-    owned: bool,
+    attached: bool,
+    preserve_on_close: bool,
     hooks_active: bool,
     state: Mutex<State>,
     event_tx: mpsc::UnboundedSender<AgentEvent>,
@@ -595,7 +597,7 @@ impl AgentSessionHandle for HerdrSessionHandle {
             listener.abort();
             let _ = listener.await;
         }
-        if session.owned {
+        if !session.preserve_on_close {
             session.cli.remove_owned(&session.address).await?;
         }
         resources.hooks.take();
@@ -666,8 +668,12 @@ impl AgentSessionHandle for HerdrSessionHandle {
         Ok(())
     }
 
+    fn runtime_ref(&self) -> Option<String> {
+        Some(self.session.address.clone())
+    }
+
     fn metadata(&self) -> Value {
         let s = &self.session;
-        json!({"runtime": "herdr", "address": s.address, "name": s.name, "attached": !s.owned, "hooks_enabled": s.hooks_active})
+        json!({"runtime": "herdr", "address": s.address, "name": s.name, "attached": s.attached, "hooks_enabled": s.hooks_active})
     }
 }

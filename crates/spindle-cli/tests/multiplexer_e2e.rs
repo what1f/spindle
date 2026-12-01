@@ -141,6 +141,7 @@ impl ImTransport for FakeIm {
 
     async fn update_approval_card(
         &self,
+        _thread: &ThreadRef,
         _message_id: &str,
         _title: &str,
         _resolved_markdown: &str,

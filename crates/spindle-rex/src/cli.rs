@@ -130,11 +130,20 @@ impl RexRuntime {
             )
             .await?,
         )?;
-        Ok(Block {
+        let block = Block {
             bin: self.rex_bin.clone(),
             session: info.session_id,
             id: info.block.block_id,
-        })
+        };
+        // A keep-open block still has an inspectable ID after its program exits.
+        let process = block
+            .call(&["block", "call"], &["process"], copy().find_block)
+            .await?;
+        let process: serde_json::Value = decode(&process)?;
+        if process["child"].is_null() {
+            return Err(SpindleError::NotFound(copy().find_block.into()));
+        }
+        Ok(block)
     }
 }
 

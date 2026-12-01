@@ -1,12 +1,18 @@
 //! Feishu REST requests. Only HTTP status and platform error codes leave this module.
-use std::time::{Duration, Instant};
+mod attachments;
+pub(crate) use attachments::Resource;
+
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use reqwest::{Method, RequestBuilder};
 use serde_json::{Value, json};
 use spindle_core::{
     BotIdentity, CopyOverrides, ImPlatform, SessionId, SpindleError, SpindleResult,
 };
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::{Mutex, OnceCell, RwLock};
 
 use crate::FeishuConfig;
 
@@ -15,6 +21,7 @@ pub(crate) struct Client {
     config: FeishuConfig,
     token: Mutex<Option<(String, Instant)>>,
     identity: OnceCell<BotIdentity>,
+    names: RwLock<HashMap<String, String>>,
 }
 
 struct ApiError {
@@ -44,6 +51,10 @@ pub(crate) fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str().filter(|s| !s.trim().is_empty())
 }
 
+fn path_segment(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
 pub(crate) fn required(value: &Value, key: &str) -> SpindleResult<String> {
     field(value, key)
         .map(str::to_owned)
@@ -71,6 +82,7 @@ impl Client {
             config,
             token: Mutex::default(),
             identity: OnceCell::new(),
+            names: RwLock::default(),
         })
     }
 
@@ -157,20 +169,14 @@ impl Client {
         Ok(token)
     }
 
-    async fn authorized(
+    async fn with_token<T, F: Future<Output = Result<T, RequestError>>>(
         &self,
-        method: Method,
-        path: &str,
-        body: Option<&Value>,
-    ) -> Result<Value, RequestError> {
+        send: impl Fn(String) -> F,
+    ) -> Result<T, RequestError> {
         let mut refreshed = false;
         loop {
             let token = self.token().await.map_err(RequestError::Other)?;
-            let mut request = self.request(method.clone(), path).bearer_auth(&token);
-            if let Some(body) = body {
-                request = request.json(body);
-            }
-            match Self::execute(request).await {
+            match send(token.clone()).await {
                 Err(RequestError::Api(e))
                     if !refreshed && matches!(e.code, Some(99991663 | 99991668)) =>
                 {
@@ -183,6 +189,50 @@ impl Client {
                 result => return result,
             }
         }
+    }
+
+    async fn authorized(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, RequestError> {
+        self.with_token(|token| {
+            let mut request = self.request(method.clone(), path).bearer_auth(token);
+            if let Some(body) = body {
+                request = request.json(body);
+            }
+            Self::execute(request)
+        })
+        .await
+    }
+
+    pub(crate) async fn sender_name(&self, id: &str, supplied: &str) -> String {
+        if supplied != id {
+            self.names.write().await.insert(id.into(), supplied.into());
+            return supplied.into();
+        }
+        if let Some(name) = self.names.read().await.get(id) {
+            return name.clone();
+        }
+        let path = format!(
+            "/open-apis/contact/v3/users/{}?user_id_type=open_id",
+            path_segment(id)
+        );
+        let name = match self.authorized(Method::GET, &path, None).await {
+            Ok(response) => field(&response["data"]["user"], "name")
+                .unwrap_or(id)
+                .to_owned(),
+            Err(RequestError::Api(e))
+                if e.status == 403
+                    || matches!(e.code, Some(41050 | 99991672 | 99991676 | 99991679)) =>
+            {
+                id.to_owned()
+            }
+            Err(_) => return id.to_owned(),
+        };
+        self.names.write().await.insert(id.into(), name.clone());
+        name
     }
 
     pub(crate) async fn api(

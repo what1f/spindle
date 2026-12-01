@@ -1,5 +1,5 @@
 use crate::copy::copy;
-use serde_json::{Value, json};
+use serde_json::json;
 use spindle_core::{SpawnAgentSpec, SpindleError, SpindleResult};
 use std::{
     fs, io,
@@ -61,13 +61,16 @@ impl HookDir {
             Some("claude") if !has("--settings") => {
                 let script = dir.write("hook.sh", include_str!("hooks/claude.sh"))?;
                 let quoted = script.replace('\'', "'\\''");
-                let handler =
-                    json!([{"hooks":[{"type":"command","command":format!("sh '{quoted}'")}]}]);
-                let hooks: serde_json::Map<String, Value> =
-                    ["SessionStart", "PostToolUse", "Stop", "Notification"]
-                        .into_iter()
-                        .map(|event| (event.into(), handler.clone()))
-                        .collect();
+                let handler = json!({"type": "command", "command": format!("sh '{quoted}'")});
+                let group = json!([{"hooks": [handler]}]);
+                let hooks = json!({
+                    "SessionStart": group,
+                    "PreToolUse": [{"matcher": "AskUserQuestion", "hooks": [handler]}],
+                    "PostToolUse": group,
+                    "PermissionRequest": group,
+                    "Stop": group,
+                    "Notification": [{"matcher": "permission_prompt", "hooks": [handler]}],
+                });
                 Some((
                     "--settings",
                     dir.write("settings.json", &json!({"hooks":hooks}).to_string())?,

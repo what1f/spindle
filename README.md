@@ -1,42 +1,65 @@
 # Spindle
 
-Bridge background coding agents (`acp`, `herdr` / `hc`, `rex`) 1:1 to IM threads (built-in Feishu + external JS IM plugins over stdio JSON-RPC), enabling humans, host bots (e.g. Dora / Meerkat), and the worker agent to collaborate inside one thread with a unified context ledger.
+Bridge background coding agents (`acp`, `herdr` / `hc`, `rex`) 1:1 to IM threads (**Feishu**, **Slack**, and **Discord** — all native Rust transports with zero public webhook domain required), enabling humans, host bots (e.g. Dora / Meerkat), and worker agents to collaborate inside one thread with a unified SQLite context ledger.
 
 ## Architecture
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for crate boundaries, collaboration semantics, and protocol specs.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for crate boundaries, collaboration semantics, and protocol details.
 
 ```
-spindle-cli -> { spindle-store, spindle-acp, spindle-herdr, spindle-rex, spindle-im-feishu, spindle-plugin, spindle-gateway } -> spindle-core
+spindle-cli -> { spindle-store, spindle-acp, spindle-herdr, spindle-rex, spindle-im-feishu, spindle-im-slack, spindle-im-discord, spindle-gateway } -> spindle-core
 ```
 
-### Agent Access Layers
-- **`acp`** (`spindle-acp`): Direct child process over ACP v1 stdio (e.g. `jimu acp`, `claude-code-acp`) — zero external multiplexer dependency.
-- **`herdr`** (`spindle-herdr`) & **`rex`** (`spindle-rex`): Hosted real PTY terminals with live visibility, `attach` for existing terminals (never kills attached terminals on close), and progressive capabilities:
-  - **Zero-hook base (default)**: Native OSC 7501 status stream (`working` / `blocked` / `done` / `error`) + **read-only JSONL transcript auto-discovery** (`claude`, `codex`, `pi`) + screen delta fallback.
-  - **Optional session-scoped hooks (`hooks = true`)**: Ephemeral `0700` temp scripts (never mutates `~/.claude` / `~/.pi`) posting events to `POST /api/v1/internal/hooks/{id}` and blocking interactive approvals/questions to `POST /api/v1/internal/hooks/{id}/interact`.
-
-### IM Extension (`spindle-plugin` + `sdk/js/`)
-- Built-in **Feishu** (`spindle-im-feishu`): Dedicated topic groups, CardKit 2.0 streaming, horizontal structured **Approval Cards**, native **`AskUserQuestion`** interactive button/form cards, and `en_us` / `zh_cn` `i18n` with config copy overrides.
-- External **JS IM Plugins** (`spindle-plugin` + `sdk/js/spindle-plugin.mjs`): Zero embedded JS engine in Rust — run any Node 18+ / Bun script over stdio JSON-RPC 2.0. See `sdk/js/examples/http-im-plugin.mjs`.
+### Key Capabilities
+- **Native Multi-IM Daemon**: Run **Feishu** (WebSocket + CardKit 2.0), **Slack** (Socket Mode + Block Kit), and **Discord** (Gateway v10 + Components) simultaneously inside one daemon.
+- **Natural `@worker` Triggering with Unread Context Injection**: Side discussions in the thread (without `@worker`) are persisted in SQLite and automatically injected as incremental context on the next `@worker` turn without ever duplicating earlier messages.
+- **Bidirectional File & Image Attachments**: Inbound images/files from Feishu, Slack, and Discord are downloaded locally and passed to the worker; outbound files can be uploaded via `spindle post --attach <file>` or MCP `spindle_post`.
+- **Daemon Restart Self-Healing**: On startup, surviving `herdr`/`rex` terminals are automatically reattached via persisted `runtime_ref`, while dead processes are cleanly reconciled and closed.
+- **Interactive Approval & `AskUserQuestion` Cards**: Native interactive buttons/forms across Feishu, Slack, and Discord, wired both to MCP (`spindle_ask_user`) and to Claude Code's ephemeral bidirectional hook (`PermissionRequest` + `PreToolUse(AskUserQuestion)` via `/api/v1/internal/hooks/{id}/interact`).
 
 ## Quick Start
 
-### 1. Configure Presets (`~/.config/spindle/config.toml`)
+### 1. Auto-Generate Config (`spindle init`)
 
-Keep secrets in `~/.config/spindle/dev.env` (`SPINDLE_WORKER_APP_ID`, `SPINDLE_WORKER_APP_SECRET`) and put reusable presets/defaults in `~/.config/spindle/config.toml`:
+```bash
+spindle init
+```
+
+`spindle init` probes installed CLIs (`jimu`, `claude`, `codex`, `pi`, `hc`, `rex`) via `which` and writes `~/.config/spindle/config.toml`. Keep bot credentials in `~/.config/spindle/dev.env` (`chmod 600`):
+
+```env
+# Feishu
+SPINDLE_WORKER_APP_ID=cli_...
+SPINDLE_WORKER_APP_SECRET=...
+
+# Slack (optional, enables Slack automatically)
+SPINDLE_SLACK_BOT_TOKEN=xoxb-...
+SPINDLE_SLACK_APP_TOKEN=xapp-...
+
+# Discord (optional, enables Discord automatically)
+SPINDLE_DISCORD_BOT_TOKEN=...
+```
+
+Example `~/.config/spindle/config.toml`:
 
 ```toml
 default_agent = "jimu"
 
 [im]
+default = "feishu"               # feishu | slack | discord
 default_owner_open_id = "ou_xxx" # or default_chat_id = "oc_xxx"
-locale = "auto"                  # auto / en / zh
+locale = "auto"                  # auto | en | zh
 
-# Optional: switch IM backend to an external JS plugin
-# [im.plugin]
-# command = "node"
-# args = ["/path/to/my-slack-plugin.mjs"]
+[im.feishu]
+enabled = true
+
+# [im.slack]
+# enabled = true
+# default_channel_id = "C01234567"
+
+# [im.discord]
+# enabled = true
+# default_channel_id = "123456789012345678"
 
 [agents.jimu]
 runtime = "acp"
@@ -55,21 +78,28 @@ args = ["-m", "gpt-6-luna"]
 hooks = false
 ```
 
-### 2. Start the Resident Daemon
+### 2. Start the Resident Daemon (or Install macOS `launchd` Service)
 
 ```bash
-cargo run --release -p spindle-cli -- daemon --listen 127.0.0.1:7841
+# Foreground
+spindle daemon --listen 127.0.0.1:7841
+spindle stop
+
+# Or install as a background launchd service (macOS)
+spindle service install
+spindle service status
+spindle service uninstall
 ```
 
 ### 3. Shorthand CLI
 
 ```bash
-spindle agents                                 # List configured presets
-spindle claude "Investigate auth lock"         # Uses [agents.claude], cwd=., default target
-spindle jimu "Review recent diff"              # Uses [agents.jimu] over ACP
-spindle claude "Fix tests" -- --model opus     # Append extra args to preset
-spindle attach t2                              # Auto-detects herdr (t2) or rex (block:...)
-spindle post <sid> "Focus on v2" --mention-worker --interrupt
+spindle agents                                         # List configured presets
+spindle claude "Investigate auth lock"                 # Uses [agents.claude], cwd=., default IM
+spindle jimu "Review recent diff" --platform slack     # Target a specific IM platform
+spindle claude "Fix tests" -- --model opus             # Append extra args to preset
+spindle attach t2                                      # Auto-detects herdr (t2) or rex (block:...)
+spindle post <sid> "Focus on v2" --mention-worker --interrupt --attach ./trace.log
 spindle cancel <sid>
 spindle ask <sid> "Target env?" --option "Staging" --option "Prod" --free-text
 spindle close <sid>
@@ -81,8 +111,8 @@ Point any MCP client (Dora, Meerkat, Claude Code, Codex, etc.) to `http://127.0.
 
 Exposed MCP tools:
 - `spindle_agents` — List configured presets (`[agents.<name>]`).
-- `spindle_spawn` — Spawn (by `agent` preset or explicit `runtime`/`command`) or attach (`attach_ref`).
-- `spindle_post` — Post into the thread (`mention_worker: true` triggers worker; `interrupt: true` cancels the active turn first).
+- `spindle_spawn` — Spawn (by `agent` preset or explicit `runtime`/`command`, optional `platform`) or attach (`attach_ref`).
+- `spindle_post` — Post into the thread (`mention_worker: true`, optional `interrupt: true`, optional `attachments`).
 - `spindle_cancel` — Cancel the currently active turn.
 - `spindle_approve` — Resolve a pending approval request.
 - `spindle_ask_user` — Post an interactive `AskUserQuestion` card and return the user's selection / free text.
@@ -94,12 +124,12 @@ Exposed MCP tools:
 ## Verification
 
 ```bash
-# Fast workspace E2E (SQLite + ACP + MCP + presets + interrupt + AskUserQuestion + blocking hook + real Node JS IM plugin)
+# Fast workspace E2E (Gateway multi-IM + unread context + attachments + reconcile + native Slack & Discord mock HTTP/WS)
 cargo test --workspace
 
-# Real herdr (`hc`) + rex (`rex`) multiplexer E2E (zero-hook OSC, zero-hook JSONL auto-discovery, attach, optional hooks)
+# Real herdr (`hc`) + rex (`rex`) multiplexer E2E
 cargo test --test multiplexer_e2e -- --ignored --nocapture --test-threads=1
 
-# Live Feishu E2E (real user + host bot + jimu acp + herdr preset + structured approval & AskUserQuestion form card)
+# Live Feishu E2E (real user + host bot + worker bot + jimu acp + herdr + approval & AskUserQuestion cards)
 cargo test --test feishu_live_e2e -- --ignored --nocapture
 ```

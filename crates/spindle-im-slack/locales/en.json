@@ -1,0 +1,14 @@
+{
+  "approval": "Approval requested",
+  "question": "Question",
+  "allow": "Allow",
+  "reject": "Reject",
+  "submit": "Submit",
+  "cancel": "Cancel",
+  "select": "Select an option",
+  "answer": "Enter an answer",
+  "done": "✓ Done",
+  "failed": "⚠ Failed",
+  "cancelled": "Cancelled",
+  "closed": "Closed"
+}

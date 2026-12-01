@@ -66,8 +66,9 @@ impl SpindleStore for SqliteStore {
                 "INSERT INTO sessions
                 (id, title, runtime_kind, agent_command, cwd, state, platform, chat_id,
                  root_message_id, thread_id, thread_url, p2p_entry_message_id, worker_bot_id,
-                 worker_bot_name, watch_events_json, metadata_json, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 worker_bot_name, runtime_ref, owned_runtime, last_seen_entry_id,
+                 watch_events_json, metadata_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     session.id.0,
                     session.title,
@@ -83,6 +84,9 @@ impl SpindleStore for SqliteStore {
                     thread.p2p_entry_message_id,
                     session.worker_bot_id,
                     session.worker_bot_name,
+                    session.runtime_ref,
+                    i64::from(session.owned_runtime),
+                    session.last_seen_entry_id,
                     json!(session.watch_events).to_string(),
                     session.metadata.to_string(),
                     timestamp(session.created_at),
@@ -129,6 +133,49 @@ impl SpindleStore for SqliteStore {
             return Err(SpindleError::NotFound(id.to_string()));
         }
         Ok(())
+    }
+
+    async fn update_session_last_seen(
+        &self,
+        id: &SessionId,
+        entry_id: EntryId,
+    ) -> SpindleResult<()> {
+        let key = id.0.clone();
+        let count = self
+            .run(move |db| {
+                db.execute(
+                    "UPDATE sessions SET last_seen_entry_id = MAX(last_seen_entry_id, ?), updated_at = ? WHERE id = ?",
+                    params![entry_id, timestamp(Utc::now()), key],
+                )
+            })
+            .await?;
+        if count == 0 {
+            return Err(SpindleError::NotFound(id.to_string()));
+        }
+        Ok(())
+    }
+
+    async fn cancel_pending_approvals(
+        &self,
+        session_id: &SessionId,
+    ) -> SpindleResult<Vec<ApprovalId>> {
+        let key = session_id.0.clone();
+        self.run(move |db| {
+            let mut stmt =
+                db.prepare("SELECT id FROM approvals WHERE session_id = ? AND status = 'pending'")?;
+            let ids: Vec<ApprovalId> = stmt
+                .query_map([&key], |row| Ok(ApprovalId::from(row.get::<_, String>(0)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if !ids.is_empty() {
+                db.execute(
+                    "UPDATE approvals SET status = 'cancelled', resolved_at = ?
+                     WHERE session_id = ? AND status = 'pending'",
+                    params![timestamp(Utc::now()), &key],
+                )?;
+            }
+            Ok(ids)
+        })
+        .await
     }
 
     async fn find_session_by_thread(

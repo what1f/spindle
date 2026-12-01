@@ -1,0 +1,13 @@
+{
+  "approval": "请求批准",
+  "allow": "允许",
+  "reject": "拒绝",
+  "question": "提问",
+  "submit": "提交",
+  "cancel": "取消",
+  "reply": "回复",
+  "input": "请输入回答",
+  "select": "请选择",
+  "open": "打开话题",
+  "full_text": "全文.md"
+}

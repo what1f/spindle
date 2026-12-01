@@ -19,8 +19,9 @@ spindle-acp.workspace = true
 spindle-core.workspace = true
 spindle-gateway.workspace = true
 spindle-herdr.workspace = true
+spindle-im-discord.workspace = true
 spindle-im-feishu.workspace = true
-spindle-plugin.workspace = true
+spindle-im-slack.workspace = true
 spindle-rex.workspace = true
 spindle-store.workspace = true
 tokio.workspace = true
@@ -30,4 +31,6 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+futures.workspace = true
+tokio-tungstenite.workspace = true
 uuid.workspace = true

@@ -46,7 +46,10 @@ impl SpindleGateway {
             let pending_options = spec.options.clone();
             let prompt = spec.prompt.clone();
             let session = &active.session;
-            let message_id = self.im.post_question_card(&session.thread, spec).await?;
+            let message_id = self
+                .transport(session.thread.platform)?
+                .post_question_card(&session.thread, spec)
+                .await?;
             self.record_outbound(&session.thread, &message_id).await?;
             payload["im_message_id"] = json!(message_id);
             self.store
@@ -198,8 +201,8 @@ impl SpindleGateway {
             .await?;
         let update = match pending.message_id {
             Some(id) => {
-                self.im
-                    .update_question_card(&id, &pending.title, &resolution)
+                self.transport(active.session.thread.platform)?
+                    .update_question_card(&active.session.thread, &id, &pending.title, &resolution)
                     .await
             }
             None => Ok(()),

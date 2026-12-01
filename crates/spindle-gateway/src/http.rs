@@ -200,7 +200,11 @@ async fn post_message(
     Path(id): Path<SessionId>,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<ContextEntry>> {
-    Ok(Json(gateway.post_message(scoped(id, body)?).await?))
+    let input: PostInput = scoped(id, body)?;
+    let req = input
+        .into_request(gateway.config().copy.locale.as_deref())
+        .await?;
+    Ok(Json(gateway.post_message(req).await?))
 }
 
 async fn approve(

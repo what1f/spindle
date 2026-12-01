@@ -1,6 +1,8 @@
 use crate::error::SpindleResult;
 use crate::ids::{ApprovalId, ImPlatform, QuestionId, SessionId};
-use crate::model::{Actor, ApprovalOption, Mention, QuestionOption, ThreadRef, ThreadTarget};
+use crate::model::{
+    Actor, ApprovalOption, Attachment, Mention, QuestionOption, ThreadRef, ThreadTarget,
+};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -32,6 +34,9 @@ pub struct OutboundMessage {
     /// Optional author badge when mirroring a host bot message into the thread.
     #[serde(default)]
     pub author_label: Option<String>,
+    /// Optional local file/image attachments to upload into the thread.
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,7 +66,7 @@ pub struct AskUserQuestionSpec {
     pub placeholder: Option<String>,
 }
 
-/// Events delivered from the IM platform (via WebSocket / Socket Mode / Plugin stdio) into the Gateway.
+/// Events delivered from the IM platform (via WebSocket / Socket Mode / Gateway) into the Gateway.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InboundImEvent {
@@ -75,6 +80,8 @@ pub enum InboundImEvent {
         sender: Actor,
         text: String,
         mentions: Vec<Mention>,
+        #[serde(default)]
+        attachments: Vec<Attachment>,
     },
     ApprovalAction {
         platform: ImPlatform,
@@ -147,6 +154,7 @@ pub trait ImTransport: Send + Sync {
     /// Update an approval card after it is resolved.
     async fn update_approval_card(
         &self,
+        thread: &ThreadRef,
         message_id: &str,
         title: &str,
         resolution_markdown: &str,
@@ -168,6 +176,7 @@ pub trait ImTransport: Send + Sync {
                 text: lines.join("\n"),
                 mentions: Vec::new(),
                 author_label: None,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -176,6 +185,7 @@ pub trait ImTransport: Send + Sync {
     /// Update a question card after it is answered or cancelled.
     async fn update_question_card(
         &self,
+        _thread: &ThreadRef,
         _message_id: &str,
         _title: &str,
         _resolution_markdown: &str,
@@ -196,6 +206,7 @@ pub trait ImTransport: Send + Sync {
                 text: format!("**{title}**\n{body}"),
                 mentions: Vec::new(),
                 author_label: None,
+                attachments: Vec::new(),
             },
         )
         .await

@@ -2,14 +2,47 @@
 use serde_json::Value;
 use spindle_core::{Actor, ActorKind, BotIdentity, ImPlatform, InboundImEvent, Mention};
 
-use crate::client::field;
+use crate::client::{Client, Resource, field};
 
-pub(crate) fn event(bytes: &[u8], bot: &BotIdentity) -> Option<InboundImEvent> {
+pub(crate) struct PendingEvent {
+    pub(crate) event: InboundImEvent,
+    resources: Vec<Resource>,
+}
+
+impl PendingEvent {
+    pub(crate) async fn resolve(mut self, client: &Client) -> InboundImEvent {
+        if let InboundImEvent::ThreadMessage {
+            sender,
+            message_id,
+            attachments,
+            ..
+        } = &mut self.event
+        {
+            if sender.kind == ActorKind::Human {
+                sender.name = client.sender_name(&sender.id, &sender.name).await;
+            }
+            for resource in self.resources {
+                match client.download(message_id, resource).await {
+                    Ok(attachment) => attachments.push(attachment),
+                    Err(error) => {
+                        tracing::warn!(%message_id, %error, "Could not download Feishu attachment")
+                    }
+                }
+            }
+        }
+        self.event
+    }
+}
+
+pub(crate) fn event(bytes: &[u8], bot: &BotIdentity) -> Option<PendingEvent> {
     let envelope: Value = serde_json::from_slice(bytes).ok()?;
     let event = &envelope["event"];
     match field(&envelope["header"], "event_type")? {
         "im.message.receive_v1" => thread_message(event, bot),
-        "card.action.trigger" => card_action(event),
+        "card.action.trigger" => Some(PendingEvent {
+            event: card_action(event)?,
+            resources: Vec::new(),
+        }),
         _ => None,
     }
 }
@@ -63,7 +96,7 @@ fn card_action(event: &Value) -> Option<InboundImEvent> {
     }
 }
 
-fn thread_message(event: &Value, bot: &BotIdentity) -> Option<InboundImEvent> {
+fn thread_message(event: &Value, bot: &BotIdentity) -> Option<PendingEvent> {
     let message = &event["message"];
     let id = field(message, "message_id")?;
     let thread_id = field(message, "thread_id");
@@ -81,9 +114,21 @@ fn thread_message(event: &Value, bot: &BotIdentity) -> Option<InboundImEvent> {
     };
 
     let content: Value = serde_json::from_str(field(message, "content")?).ok()?;
+    let mut resources = Vec::new();
     let mut text = match field(message, "message_type")? {
         "text" => content["text"].as_str()?.to_owned(),
-        "post" => post_text(&content)?,
+        "post" => post_text(&content, &mut resources)?,
+        "image" => {
+            resources.push(Resource::Image(field(&content, "image_key")?.into()));
+            String::new()
+        }
+        "file" => {
+            resources.push(Resource::File {
+                key: field(&content, "file_key")?.into(),
+                filename: field(&content, "file_name").unwrap_or("attachment").into(),
+            });
+            String::new()
+        }
         _ => return None,
     };
     let mut mentions = Vec::new();
@@ -112,7 +157,7 @@ fn thread_message(event: &Value, bot: &BotIdentity) -> Option<InboundImEvent> {
     } else {
         field(sender, "name").unwrap_or(sender_id)
     };
-    Some(InboundImEvent::ThreadMessage {
+    let event = InboundImEvent::ThreadMessage {
         platform: ImPlatform::Feishu,
         chat_id: field(message, "chat_id")?.into(),
         root_message_id: root
@@ -128,10 +173,12 @@ fn thread_message(event: &Value, bot: &BotIdentity) -> Option<InboundImEvent> {
         },
         text: text.trim().into(),
         mentions,
-    })
+        attachments: Vec::new(),
+    };
+    Some(PendingEvent { event, resources })
 }
 
-fn post_text(content: &Value) -> Option<String> {
+fn post_text(content: &Value, resources: &mut Vec<Resource>) -> Option<String> {
     // Received posts normally contain the localized body directly.
     let post = if content["content"].is_array() {
         content
@@ -156,6 +203,11 @@ fn post_text(content: &Value) -> Option<String> {
                             .or(node["href"].as_str())
                             .unwrap_or(""),
                     );
+                }
+                Some("img") => {
+                    if let Some(key) = field(node, "image_key") {
+                        resources.push(Resource::Image(key.into()));
+                    }
                 }
                 Some("at") => {
                     if let Some(name) = field(node, "user_name") {

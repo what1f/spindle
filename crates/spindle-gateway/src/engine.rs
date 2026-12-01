@@ -1,5 +1,7 @@
 mod approvals;
+mod context;
 mod questions;
+mod reconcile;
 mod requests;
 mod turns;
 
@@ -10,6 +12,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::{Mutex, OnceCell, RwLock, broadcast, mpsc, oneshot};
 
+pub use reconcile::ReconcileReport;
 pub use requests::*;
 
 struct ActiveSession {
@@ -24,6 +27,22 @@ struct ActiveSession {
     exited: bool,
 }
 
+impl ActiveSession {
+    fn new_live(session: SessionRecord, handle: Box<dyn AgentSessionHandle>) -> LiveSession {
+        Arc::new(Mutex::new(Self {
+            session,
+            handle: Arc::from(handle),
+            turn: None,
+            queued: VecDeque::new(),
+            approvals: HashMap::new(),
+            hook_approvals: HashMap::new(),
+            pending_questions: HashMap::new(),
+            discard_cancelled_updates: false,
+            exited: false,
+        }))
+    }
+}
+
 struct Turn {
     card: Box<dyn StreamCardHandle>,
     markdown: String,
@@ -32,31 +51,72 @@ struct Turn {
 
 type LiveSession = Arc<Mutex<ActiveSession>>;
 
-pub struct SpindleGateway {
-    active: RwLock<HashMap<SessionId, LiveSession>>,
+#[derive(Default)]
+struct PlatformState {
+    dedicated_group: Mutex<()>,
     bot: OnceCell<BotIdentity>,
     inbound: OnceCell<()>,
-    dedicated_group: Mutex<()>,
+}
+
+pub struct SpindleGateway {
+    active: RwLock<HashMap<SessionId, LiveSession>>,
+    platforms: HashMap<ImPlatform, PlatformState>,
+    default_platform: ImPlatform,
+    recovery: Mutex<()>,
     publish: Mutex<()>,
     store: Arc<dyn SpindleStore>,
     default_runtime: String,
     runtimes: HashMap<String, Arc<dyn AgentRuntime>>,
-    im: Arc<dyn ImTransport>,
+    ims: HashMap<ImPlatform, Arc<dyn ImTransport>>,
     config: GatewayConfig,
     events_tx: broadcast::Sender<SpindleEvent>,
 }
 
 impl SpindleGateway {
+    /// Register a single transport. The first runtime is the default.
     pub fn new(
         store: Arc<dyn SpindleStore>,
-        runtime: Arc<dyn AgentRuntime>,
         im: Arc<dyn ImTransport>,
+        runtimes: Vec<Arc<dyn AgentRuntime>>,
         config: GatewayConfig,
     ) -> Arc<Self> {
-        let default_kind = runtime.kind().to_owned();
-        let mut runtimes = HashMap::new();
-        runtimes.insert(default_kind.clone(), runtime);
-        Self::with_runtimes(store, default_kind, runtimes, im, config)
+        Self::new_multi(store, vec![im], None, runtimes, config)
+            .expect("register at least one runtime and use distinct runtime kinds")
+    }
+
+    /// The first transport and runtime are the defaults unless explicitly selected.
+    pub fn new_multi(
+        store: Arc<dyn SpindleStore>,
+        ims: Vec<Arc<dyn ImTransport>>,
+        default_platform: Option<ImPlatform>,
+        runtimes: Vec<Arc<dyn AgentRuntime>>,
+        config: GatewayConfig,
+    ) -> SpindleResult<Arc<Self>> {
+        let messages = crate::copy::text(config.copy.locale.as_deref());
+        let default_runtime = runtimes
+            .first()
+            .ok_or_else(|| SpindleError::InvalidInput(messages.missing_runtime.into()))?
+            .kind()
+            .to_owned();
+        let mut registered = HashMap::new();
+        for runtime in runtimes {
+            if registered
+                .insert(runtime.kind().to_owned(), runtime)
+                .is_some()
+            {
+                return Err(SpindleError::InvalidInput(
+                    messages.duplicate_runtime.into(),
+                ));
+            }
+        }
+        Self::registered(
+            store,
+            ims,
+            default_platform,
+            registered,
+            default_runtime,
+            config,
+        )
     }
 
     pub fn with_runtimes(
@@ -66,20 +126,57 @@ impl SpindleGateway {
         im: Arc<dyn ImTransport>,
         config: GatewayConfig,
     ) -> Arc<Self> {
-        let (events_tx, _) = broadcast::channel(1024);
-        Arc::new(Self {
+        Self::registered(
             store,
-            default_runtime: default_runtime.into(),
+            vec![im],
+            None,
             runtimes,
-            im,
+            default_runtime.into(),
+            config,
+        )
+        .expect("single transport registered")
+    }
+
+    fn registered(
+        store: Arc<dyn SpindleStore>,
+        transports: Vec<Arc<dyn ImTransport>>,
+        default_platform: Option<ImPlatform>,
+        runtimes: HashMap<String, Arc<dyn AgentRuntime>>,
+        default_runtime: String,
+        config: GatewayConfig,
+    ) -> SpindleResult<Arc<Self>> {
+        let messages = crate::copy::text(config.copy.locale.as_deref());
+        let default_platform = default_platform
+            .or_else(|| transports.first().map(|im| im.platform()))
+            .ok_or_else(|| SpindleError::InvalidInput(messages.missing_platform.into()))?;
+        let mut ims = HashMap::new();
+        for im in transports {
+            if ims.insert(im.platform(), im).is_some() {
+                return Err(SpindleError::InvalidInput(
+                    messages.duplicate_platform.into(),
+                ));
+            }
+        }
+        if !ims.contains_key(&default_platform) {
+            return Err(SpindleError::InvalidInput(
+                messages.unavailable_platform.into(),
+            ));
+        }
+        let platforms = ims.keys().map(|p| (*p, PlatformState::default())).collect();
+        let (events_tx, _) = broadcast::channel(1024);
+        Ok(Arc::new(Self {
+            store,
+            runtimes,
+            default_runtime,
+            ims,
+            default_platform,
+            platforms,
             config,
             events_tx,
             active: RwLock::default(),
-            bot: OnceCell::new(),
-            inbound: OnceCell::new(),
-            dedicated_group: Mutex::new(()),
+            recovery: Mutex::new(()),
             publish: Mutex::new(()),
-        })
+        }))
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<SpindleEvent> {
@@ -103,7 +200,7 @@ impl SpindleGateway {
     }
 
     pub fn im(&self) -> &Arc<dyn ImTransport> {
-        &self.im
+        &self.ims[&self.default_platform]
     }
 
     pub fn config(&self) -> &GatewayConfig {
@@ -122,34 +219,53 @@ impl SpindleGateway {
         json!({"default_agent": self.config.default_agent, "agents": agents})
     }
 
-    async fn bot(&self) -> SpindleResult<&BotIdentity> {
-        self.bot.get_or_try_init(|| self.im.bot_identity()).await
+    fn transport(&self, platform: ImPlatform) -> SpindleResult<&dyn ImTransport> {
+        self.ims
+            .get(&platform)
+            .map(Arc::as_ref)
+            .ok_or_else(|| SpindleError::InvalidInput(self.messages().unavailable_platform.into()))
+    }
+
+    async fn bot(&self, platform: ImPlatform) -> SpindleResult<&BotIdentity> {
+        let im = self.transport(platform)?;
+        self.platforms[&platform]
+            .bot
+            .get_or_try_init(|| im.bot_identity())
+            .await
     }
 
     pub async fn start(self: &Arc<Self>) -> SpindleResult<()> {
-        self.bot().await?;
-        self.inbound
-            .get_or_try_init(|| async {
-                let (tx, mut rx) = mpsc::unbounded_channel();
-                self.im.start_inbound(tx).await?;
-                let gateway = Arc::downgrade(self);
-                tokio::spawn(async move {
-                    while let Some(event) = rx.recv().await {
-                        let Some(gateway) = gateway.upgrade() else {
-                            break;
-                        };
-                        if gateway.receive(event).await.is_err() {
-                            tracing::warn!("Could not process an incoming message");
+        self.reconcile_on_startup().await?;
+        for (&platform, im) in &self.ims {
+            self.bot(platform).await?;
+            self.platforms[&platform]
+                .inbound
+                .get_or_try_init(|| async {
+                    let (tx, mut rx) = mpsc::unbounded_channel();
+                    im.start_inbound(tx).await?;
+                    let gateway = Arc::downgrade(self);
+                    tokio::spawn(async move {
+                        while let Some(event) = rx.recv().await {
+                            let Some(gateway) = gateway.upgrade() else {
+                                break;
+                            };
+                            if gateway.receive(platform, event).await.is_err() {
+                                tracing::warn!(%platform, "Could not process an incoming message");
+                            }
                         }
-                    }
-                });
-                Ok(())
-            })
-            .await
-            .copied()
+                    });
+                    Ok::<(), SpindleError>(())
+                })
+                .await?;
+        }
+        Ok(())
     }
 
-    async fn receive(self: &Arc<Self>, event: InboundImEvent) -> SpindleResult<()> {
+    async fn receive(
+        self: &Arc<Self>,
+        source: ImPlatform,
+        event: InboundImEvent,
+    ) -> SpindleResult<()> {
         match event {
             InboundImEvent::ThreadMessage {
                 platform,
@@ -160,8 +276,9 @@ impl SpindleGateway {
                 sender,
                 text,
                 mentions,
+                attachments,
             } => {
-                if sender.id == self.bot().await?.bot_id {
+                if platform != source || sender.id == self.bot(platform).await?.bot_id {
                     return Ok(());
                 }
                 let mut session = self
@@ -192,10 +309,13 @@ impl SpindleGateway {
                 {
                     return Ok(());
                 }
-                let notify = mentions.iter().any(|m| !is_worker(&session, m));
-                let entry = self
-                    .message(&session, sender, text, mentions, message_id, notify)
-                    .await?;
+                let message = OutboundMessage {
+                    text,
+                    mentions,
+                    attachments,
+                    author_label: None,
+                };
+                let entry = self.message(&session, sender, message, message_id).await?;
                 if let Some(active) = active.as_deref_mut() {
                     self.trigger(active, &entry, false).await?;
                 }
@@ -208,7 +328,9 @@ impl SpindleGateway {
                 option_id,
                 operator,
             } => {
-                if platform != self.im.platform() {
+                if platform != source
+                    || self.require_session(&session_id).await?.thread.platform != platform
+                {
                     return Ok(());
                 }
                 self.approve_for(
@@ -231,7 +353,9 @@ impl SpindleGateway {
                 cancelled,
                 operator,
             } => {
-                if platform == self.im.platform() {
+                if platform == source
+                    && self.require_session(&session_id).await?.thread.platform == platform
+                {
                     self.answer_question(
                         &session_id,
                         AnswerQuestionRequest {
@@ -251,19 +375,20 @@ impl SpindleGateway {
 
     async fn create_thread(
         &self,
+        platform: ImPlatform,
         target: &ThreadTarget,
         title: &str,
         prompt: Option<String>,
         id: &SessionId,
     ) -> SpindleResult<ThreadRef> {
-        let platform = self.im.platform();
+        let im = self.transport(platform)?;
         let owner = match target {
             ThreadTarget::DirectUser { owner_open_id, .. } => Some(owner_open_id),
             ThreadTarget::Group { .. } => None,
         };
         // Concurrent spawns for a direct user must see the first newly created group.
         let _guard = if owner.is_some() {
-            Some(self.dedicated_group.lock().await)
+            Some(self.platforms[&platform].dedicated_group.lock().await)
         } else {
             None
         };
@@ -271,8 +396,7 @@ impl SpindleGateway {
             Some(owner) => self.store.get_dedicated_group(platform, owner).await?,
             None => None,
         };
-        let thread = self
-            .im
+        let thread = im
             .create_thread(CreateThreadRequest {
                 session_id: id.clone(),
                 target: target.clone(),
@@ -383,10 +507,14 @@ impl SpindleGateway {
                     .unwrap_or(&req.cwd);
                 format!("{name} @ {dir}")
             });
-        let bot = self.bot().await?;
+        let platform = req
+            .platform
+            .or(self.config.default_platform)
+            .unwrap_or(self.default_platform);
+        let bot = self.bot(platform).await?;
         let id = SessionId::new();
         let thread = self
-            .create_thread(target, &title, req.prompt.clone(), &id)
+            .create_thread(platform, target, &title, req.prompt.clone(), &id)
             .await?;
         let hook_endpoint = if enable_hooks {
             self.config
@@ -412,6 +540,7 @@ impl SpindleGateway {
                         None
                     }
                 }),
+            preserve_on_close: req.attach_ref.is_some(),
             attach_ref: req.attach_ref.clone(),
             enable_hooks,
             hook_endpoint,
@@ -433,6 +562,9 @@ impl SpindleGateway {
             id: id.clone(),
             title,
             runtime_kind: runtime.kind().into(),
+            runtime_ref: handle.runtime_ref(),
+            owned_runtime: req.attach_ref.is_none(),
+            last_seen_entry_id: 0,
             agent_command: if command.is_empty() {
                 req.attach_ref.unwrap_or_else(|| runtime.kind().into())
             } else {
@@ -448,23 +580,16 @@ impl SpindleGateway {
             created_at: now,
             updated_at: now,
         };
+        // Publish the stored session and its live handle together with respect to recovery.
+        let recovery = self.recovery.lock().await;
         if let Err(error) = self.store.create_session(session.clone()).await {
             let _ = handle.close().await;
             return Err(error);
         }
-        let live = Arc::new(Mutex::new(ActiveSession {
-            session,
-            handle: Arc::from(handle),
-            turn: None,
-            queued: VecDeque::new(),
-            approvals: HashMap::new(),
-            hook_approvals: HashMap::new(),
-            pending_questions: HashMap::new(),
-            discard_cancelled_updates: false,
-            exited: false,
-        }));
+        let live = ActiveSession::new_live(session, handle);
         let mut active = live.lock().await;
         self.active.write().await.insert(id.clone(), live.clone());
+        drop(recovery);
         self.drive_agent_events(live.clone(), rx);
         self.emit(
             &id,
@@ -474,15 +599,20 @@ impl SpindleGateway {
         .await?;
         if let Some(prompt) = req.prompt {
             let session = &active.session;
-            self.message(
-                session,
-                req.initiated_by.unwrap_or_else(host),
-                prompt.clone(),
-                vec![],
-                session.thread.root_message_id.clone(),
-                false,
-            )
-            .await?;
+            let entry = self
+                .message(
+                    session,
+                    req.initiated_by.unwrap_or_else(host),
+                    OutboundMessage {
+                        text: prompt.clone(),
+                        mentions: vec![],
+                        attachments: vec![],
+                        author_label: None,
+                    },
+                    session.thread.root_message_id.clone(),
+                )
+                .await?;
+            self.mark_seen(&mut active.session, entry.id).await?;
             self.start_turn(&mut active, prompt).await?;
         }
         Ok(active.session.clone())
@@ -508,6 +638,14 @@ impl SpindleGateway {
         self.store
             .record_outbound_message_id(thread.platform, id)
             .await
+    }
+
+    async fn post_status_note(&self, session: &SessionRecord, body: &str) -> SpindleResult<()> {
+        let id = self
+            .transport(session.thread.platform)?
+            .post_status_note(&session.thread, &session.title, body)
+            .await?;
+        self.record_outbound(&session.thread, &id).await
     }
 
     async fn emit(&self, id: &SessionId, kind: EventKind, payload: Value) -> SpindleResult<()> {
@@ -542,21 +680,20 @@ impl SpindleGateway {
         &self,
         session: &SessionRecord,
         actor: Actor,
-        text: String,
-        mentions: Vec<Mention>,
+        message: OutboundMessage,
         message_id: String,
-        notify: bool,
     ) -> SpindleResult<ContextEntry> {
+        let notify = message.mentions.iter().any(|m| !is_worker(session, m));
         let entry = self
             .store
             .append_context(NewContextEntry {
                 session_id: session.id.clone(),
                 kind: ContextEntryKind::Message,
                 actor,
-                text,
-                mentions,
+                text: message.text,
+                mentions: message.mentions,
                 im_message_id: Some(message_id),
-                metadata: Value::Null,
+                metadata: json!({"attachments": message.attachments}),
             })
             .await?;
         let payload = json!({"entry_id":entry.id, "actor":entry.actor, "text":entry.text,
@@ -594,22 +731,18 @@ impl SpindleGateway {
         {
             return Err(SpindleError::Conflict("Worker is offline".into()));
         }
+        let message = OutboundMessage {
+            text: req.text,
+            mentions,
+            attachments: req.attachments,
+            author_label: Some(sender.name.clone()),
+        };
         let id = self
-            .im
-            .post_in_thread(
-                &session.thread,
-                OutboundMessage {
-                    text: req.text.clone(),
-                    mentions: mentions.clone(),
-                    author_label: Some(sender.name.clone()),
-                },
-            )
+            .transport(session.thread.platform)?
+            .post_in_thread(&session.thread, message.clone())
             .await?;
         self.record_outbound(&session.thread, &id).await?;
-        let notify = mentions.iter().any(|m| !is_worker(&session, m));
-        let entry = self
-            .message(&session, sender, req.text, mentions, id, notify)
-            .await?;
+        let entry = self.message(&session, sender, message, id).await?;
         if let Some(active) = active.as_deref_mut() {
             self.trigger(active, &entry, req.interrupt && req.mention_worker)
                 .await?;
@@ -627,15 +760,17 @@ impl SpindleGateway {
             && active.session.state != SessionState::Closed
             && entry.mentions.iter().any(|m| is_worker(&active.session, m))
         {
+            let prompt = self.worker_prompt(&active.session, entry).await?;
             if interrupt && active.turn.is_some() {
                 self.cancel_active_turn(active).await?;
             }
+            self.mark_seen(&mut active.session, entry.id).await?;
             if active.turn.is_some()
                 || (active.discard_cancelled_updates && active.session.runtime_kind == "acp")
             {
-                active.queued.push_back(entry.text.clone());
+                active.queued.push_back(prompt);
             } else {
-                self.start_turn(active, entry.text.clone()).await?;
+                self.start_turn(active, prompt).await?;
             }
         }
         Ok(())
@@ -700,20 +835,14 @@ impl SpindleGateway {
         self.set_state(session, SessionState::Closed).await?;
         self.active.write().await.remove(&req.session_id);
         let body = req.summary.as_deref().unwrap_or(self.messages().closed);
-        let note = self
-            .im
-            .post_status_note(&session.thread, &session.title, body)
-            .await;
-        if let Ok(id) = &note {
-            self.record_outbound(&session.thread, id).await?;
-        }
+        let note = self.post_status_note(session, body).await;
         self.emit(
             &session.id,
             EventKind::SessionClosed,
             json!({"summary":req.summary}),
         )
         .await?;
-        note.map(|_| ())
+        note
     }
 }
 

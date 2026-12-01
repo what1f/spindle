@@ -2,12 +2,12 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use spindle_acp::AcpRuntime;
 use spindle_core::{
-    Actor, ActorKind, AgentPreset, ApprovalCardSpec, BotIdentity, CreateThreadRequest, EventKind,
-    ImPlatform, ImPluginConfig, ImTransport, InboundImEvent, Mention, OutboundMessage, SessionId,
-    SpindleEvent, SpindleResult, StreamCardHandle, ThreadRef, ThreadTarget,
+    Actor, ActorKind, AgentPreset, ApprovalCardSpec, AskUserQuestionSpec, Attachment, BotIdentity,
+    CreateThreadRequest, EventKind, ImPlatform, ImTransport, InboundImEvent, Mention,
+    OutboundMessage, SessionId, SpindleEvent, SpindleResult, StreamCardHandle, ThreadRef,
+    ThreadTarget,
 };
 use spindle_gateway::{GatewayConfig, SpindleGateway, build_router};
-use spindle_plugin::PluginImTransport;
 use spindle_store::SqliteStore;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -25,6 +25,8 @@ struct MockImState {
     stream_finishes: Vec<(String, String, String)>,
     approval_cards: Vec<(String, ApprovalCardSpec)>,
     approval_resolutions: Vec<(String, String)>,
+    question_cards: Vec<(String, AskUserQuestionSpec)>,
+    question_resolutions: Vec<(String, String)>,
     next_id: u64,
 }
 
@@ -42,12 +44,20 @@ struct MockImTransport {
 
 impl MockImTransport {
     fn new() -> (Arc<Self>, Arc<Mutex<MockImState>>) {
+        Self::for_platform(ImPlatform::Mock, "bot_worker_001", "SpindleWorker")
+    }
+
+    fn for_platform(
+        platform: ImPlatform,
+        bot_id: &str,
+        bot_name: &str,
+    ) -> (Arc<Self>, Arc<Mutex<MockImState>>) {
         let state = Arc::new(Mutex::new(MockImState::default()));
         let transport = Arc::new(Self {
             bot: BotIdentity {
-                platform: ImPlatform::Mock,
-                bot_id: "bot_worker_001".into(),
-                bot_name: "SpindleWorker".into(),
+                platform,
+                bot_id: bot_id.into(),
+                bot_name: bot_name.into(),
             },
             state: state.clone(),
         });
@@ -88,7 +98,7 @@ impl StreamCardHandle for MockStreamCard {
 #[async_trait]
 impl ImTransport for MockImTransport {
     fn platform(&self) -> ImPlatform {
-        ImPlatform::Mock
+        self.bot.platform
     }
 
     async fn bot_identity(&self) -> SpindleResult<BotIdentity> {
@@ -119,7 +129,7 @@ impl ImTransport for MockImTransport {
         };
         let root_message_id = guard.next_msg_id("root_msg");
         Ok(ThreadRef {
-            platform: ImPlatform::Mock,
+            platform: self.bot.platform,
             chat_id: chat_id.clone(),
             thread_id: format!("thr_{root_message_id}"),
             root_message_id,
@@ -169,6 +179,7 @@ impl ImTransport for MockImTransport {
 
     async fn update_approval_card(
         &self,
+        _thread: &ThreadRef,
         message_id: &str,
         _title: &str,
         resolution_markdown: &str,
@@ -177,6 +188,32 @@ impl ImTransport for MockImTransport {
             .lock()
             .await
             .approval_resolutions
+            .push((message_id.to_owned(), resolution_markdown.to_owned()));
+        Ok(())
+    }
+
+    async fn post_question_card(
+        &self,
+        _thread: &ThreadRef,
+        spec: AskUserQuestionSpec,
+    ) -> SpindleResult<String> {
+        let mut guard = self.state.lock().await;
+        let id = guard.next_msg_id("q_card");
+        guard.question_cards.push((id.clone(), spec));
+        Ok(id)
+    }
+
+    async fn update_question_card(
+        &self,
+        _thread: &ThreadRef,
+        message_id: &str,
+        _title: &str,
+        resolution_markdown: &str,
+    ) -> SpindleResult<()> {
+        self.state
+            .lock()
+            .await
+            .question_resolutions
             .push((message_id.to_owned(), resolution_markdown.to_owned()));
         Ok(())
     }
@@ -361,7 +398,7 @@ async fn mcp_thread_collaboration_at_trigger_and_approval_e2e() {
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
     let runtime = Arc::new(AcpRuntime::new());
     let (im, im_state) = MockImTransport::new();
-    let gateway = SpindleGateway::new(store, runtime, im, GatewayConfig::default());
+    let gateway = SpindleGateway::new(store, im, vec![runtime], GatewayConfig::default());
     gateway.start().await.unwrap();
 
     let mut events_rx = gateway.subscribe_events();
@@ -460,6 +497,7 @@ async fn mcp_thread_collaboration_at_trigger_and_approval_e2e() {
                 name: "Dora".into(),
                 is_worker: false,
             }],
+            attachments: Vec::new(),
         })
         .unwrap();
 
@@ -487,6 +525,7 @@ async fn mcp_thread_collaboration_at_trigger_and_approval_e2e() {
                 name: "SpindleWorker".into(),
                 is_worker: true,
             }],
+            attachments: Vec::new(),
         })
         .unwrap();
 
@@ -597,30 +636,19 @@ async fn mcp_thread_collaboration_at_trigger_and_approval_e2e() {
 }
 
 #[tokio::test]
-async fn presets_interrupt_ask_user_hook_interact_and_js_plugin_e2e() {
-    let tmp = std::env::temp_dir().join(format!("spindle-plugin-e2e-{}", Uuid::new_v4()));
+async fn multi_im_unread_context_attachments_presets_interrupt_ask_user_and_reconcile_e2e() {
+    let tmp = std::env::temp_dir().join(format!("spindle-multi-e2e-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&tmp).unwrap();
     let acp_script = write_fake_acp_agent(&tmp);
+    let sample_attachment = tmp.join("screenshot.png");
+    std::fs::write(&sample_attachment, b"fake-png-bytes").unwrap();
+    let outbound_file = tmp.join("report.txt");
+    std::fs::write(&outbound_file, b"release notes").unwrap();
 
-    // Reserve a free loopback port for the example JS IM plugin HTTP harness.
-    let plugin_port = {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap().port()
-    };
-    let plugin_script =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sdk/js/examples/http-im-plugin.mjs");
-    let mut plugin_env = BTreeMap::new();
-    plugin_env.insert("SPINDLE_PLUGIN_HTTP_PORT".into(), plugin_port.to_string());
-
-    let im = Arc::new(
-        PluginImTransport::new(ImPluginConfig {
-            command: "node".into(),
-            args: vec![plugin_script.to_string_lossy().into_owned()],
-            env: plugin_env,
-            platform: Some(ImPlatform::Plugin),
-        })
-        .expect("plugin transport"),
-    );
+    let (feishu_im, feishu_state) =
+        MockImTransport::for_platform(ImPlatform::Feishu, "bot_feishu_1", "worker");
+    let (slack_im, slack_state) =
+        MockImTransport::for_platform(ImPlatform::Slack, "U_SLACK_BOT", "worker");
 
     let mut agents = BTreeMap::new();
     agents.insert(
@@ -635,26 +663,30 @@ async fn presets_interrupt_ask_user_hook_interact_and_js_plugin_e2e() {
         },
     );
 
-    let store = Arc::new(SqliteStore::open(tmp.join("spindle.db")).expect("open sqlite"));
+    let db_path = tmp.join("spindle.db");
+    let store = Arc::new(SqliteStore::open(&db_path).expect("open sqlite"));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://{addr}");
 
-    let gateway = SpindleGateway::new(
+    let gateway = SpindleGateway::new_multi(
         store,
-        Arc::new(AcpRuntime::new()),
-        im,
+        vec![feishu_im.clone(), slack_im.clone()],
+        Some(ImPlatform::Feishu),
+        vec![Arc::new(AcpRuntime::new())],
         GatewayConfig {
-            agents,
+            agents: agents.clone(),
             default_agent: Some("demo".into()),
+            default_platform: Some(ImPlatform::Feishu),
             default_target: Some(ThreadTarget::Group {
-                chat_id: "plugin_chat_1".into(),
+                chat_id: "feishu_chat_1".into(),
             }),
             hook_base_url: Some(base_url.clone()),
             ..GatewayConfig::default()
         },
-    );
-    gateway.start().await.expect("start gateway with JS plugin");
+    )
+    .expect("multi-im gateway");
+    gateway.start().await.expect("start multi-im gateway");
     let mut events_rx = gateway.subscribe_events();
     let router = build_router(gateway.clone());
     let server = tokio::spawn(async move {
@@ -662,14 +694,13 @@ async fn presets_interrupt_ask_user_hook_interact_and_js_plugin_e2e() {
     });
 
     let http = reqwest::Client::new();
-    let plugin_base = format!("http://127.0.0.1:{plugin_port}");
 
     // 1. Verify spindle_agents exposes configured presets
     let listed = mcp_call(&http, &base_url, "spindle_agents", json!({})).await;
     assert_eq!(listed["default_agent"], json!("demo"));
     assert_eq!(listed["agents"]["demo"]["runtime"], json!("acp"));
 
-    // 2. Spawn using ONLY preset name + cwd (title & target auto-resolved!)
+    // 2. Spawn default (Feishu) session using ONLY preset + cwd
     let spawned = mcp_call(
         &http,
         &base_url,
@@ -682,14 +713,17 @@ async fn presets_interrupt_ask_user_hook_interact_and_js_plugin_e2e() {
     )
     .await;
     let session_id = SessionId(spawned["id"].as_str().unwrap().to_owned());
-    assert_eq!(spawned["thread"]["chat_id"], json!("plugin_chat_1"));
-    assert!(!spawned["title"].as_str().unwrap_or("").is_empty());
+    let root_msg_id = spawned["thread"]["root_message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(spawned["thread"]["platform"], json!("feishu"));
+    assert_eq!(spawned["thread"]["chat_id"], json!("feishu_chat_1"));
 
-    // Wait until turn enters Working state
     let working = wait_for_event(&mut events_rx, &session_id, EventKind::StateChanged).await;
     assert_eq!(working.payload["state"], json!("working"));
 
-    // 3. Interrupt the running turn with a new prompt (`interrupt: true`)
+    // 3. Interrupt active turn + send outbound attachment
     let _ = mcp_call(
         &http,
         &base_url,
@@ -697,6 +731,7 @@ async fn presets_interrupt_ask_user_hook_interact_and_js_plugin_e2e() {
         json!({
             "session_id": session_id.as_str(),
             "text": "REDIRECTED-AFTER-INTERRUPT",
+            "attachments": [outbound_file.to_str().unwrap()],
             "mention_worker": true,
             "interrupt": true
         }),
@@ -710,11 +745,136 @@ async fn presets_interrupt_ask_user_hook_interact_and_js_plugin_e2e() {
             .unwrap_or("")
             .contains("REDIRECTED-AFTER-INTERRUPT")
     );
+    assert!(
+        feishu_state
+            .lock()
+            .await
+            .thread_posts
+            .iter()
+            .any(|(_, msg)| msg.attachments.iter().any(|a| a.filename == "report.txt")),
+        "outbound attachment must reach IM transport"
+    );
 
-    // 4. AskUserQuestion via MCP -> JS IM plugin renders question -> inbound answer unblocks MCP!
+    // 4. Incremental Unread Thread Context Injection + Inbound Attachment!
+    // Human chats WITHOUT @worker (with an attachment), then triggers @worker alone.
+    let feishu_tx = feishu_state.lock().await.inbound_tx.clone().unwrap();
+    feishu_tx
+        .send(InboundImEvent::ThreadMessage {
+            platform: ImPlatform::Feishu,
+            chat_id: "feishu_chat_1".into(),
+            root_message_id: root_msg_id.clone(),
+            thread_id: None,
+            message_id: "side_msg_1".into(),
+            sender: Actor {
+                kind: ActorKind::Human,
+                id: "ou_leo".into(),
+                name: "Leo".into(),
+            },
+            text: "Remember: keep zero unit tests and inspect the screenshot".into(),
+            mentions: Vec::new(),
+            attachments: vec![Attachment {
+                filename: "screenshot.png".into(),
+                mime_type: Some("image/png".into()),
+                local_path: sample_attachment.to_string_lossy().into_owned(),
+                size_bytes: Some(14),
+                im_file_key: Some("img_key_1".into()),
+            }],
+        })
+        .unwrap();
+    wait_for_event(&mut events_rx, &session_id, EventKind::MessagePosted).await;
+
+    feishu_tx
+        .send(InboundImEvent::ThreadMessage {
+            platform: ImPlatform::Feishu,
+            chat_id: "feishu_chat_1".into(),
+            root_message_id: root_msg_id.clone(),
+            thread_id: None,
+            message_id: "trigger_after_side".into(),
+            sender: Actor {
+                kind: ActorKind::Human,
+                id: "ou_leo".into(),
+                name: "Leo".into(),
+            },
+            text: "@worker go ahead".into(),
+            mentions: vec![Mention {
+                id: "bot_feishu_1".into(),
+                name: "worker".into(),
+                is_worker: true,
+            }],
+            attachments: Vec::new(),
+        })
+        .unwrap();
+    let with_ctx = wait_for_event(&mut events_rx, &session_id, EventKind::TurnCompleted).await;
+    let reply = with_ctx.payload["final_text"].as_str().unwrap_or("");
+    assert!(
+        reply.contains("Remember: keep zero unit tests"),
+        "worker must receive missed side-discussion messages: {reply}"
+    );
+    assert!(
+        reply.contains("screenshot.png"),
+        "worker must receive inbound attachment path from missed discussion: {reply}"
+    );
+
+    // Follow-up @worker with NO side discussion must NOT re-inject the already-delivered message!
+    feishu_tx
+        .send(InboundImEvent::ThreadMessage {
+            platform: ImPlatform::Feishu,
+            chat_id: "feishu_chat_1".into(),
+            root_message_id: root_msg_id.clone(),
+            thread_id: None,
+            message_id: "trigger_clean_followup".into(),
+            sender: Actor {
+                kind: ActorKind::Human,
+                id: "ou_leo".into(),
+                name: "Leo".into(),
+            },
+            text: "@worker clean followup".into(),
+            mentions: vec![Mention {
+                id: "bot_feishu_1".into(),
+                name: "worker".into(),
+                is_worker: true,
+            }],
+            attachments: Vec::new(),
+        })
+        .unwrap();
+    let followup = wait_for_event(&mut events_rx, &session_id, EventKind::TurnCompleted).await;
+    let followup_reply = followup.payload["final_text"].as_str().unwrap_or("");
+    assert!(followup_reply.contains("clean followup"));
+    assert!(
+        !followup_reply.contains("Remember: keep zero unit tests"),
+        "already-delivered thread messages must not be duplicated: {followup_reply}"
+    );
+
+    // 5. Multi-IM routing: spawn a second session explicitly on Slack in the SAME gateway!
+    let slack_spawned = mcp_call(
+        &http,
+        &base_url,
+        "spindle_spawn",
+        json!({
+            "platform": "slack",
+            "agent": "demo",
+            "target": { "kind": "group", "chat_id": "C_SLACK_1" },
+            "cwd": tmp.to_str().unwrap(),
+            "prompt": "Hello from Slack"
+        }),
+    )
+    .await;
+    let slack_sid = SessionId(slack_spawned["id"].as_str().unwrap().to_owned());
+    assert_eq!(slack_spawned["thread"]["platform"], json!("slack"));
+    assert_eq!(slack_spawned["thread"]["chat_id"], json!("C_SLACK_1"));
+    let slack_turn = wait_for_event(&mut events_rx, &slack_sid, EventKind::TurnCompleted).await;
+    assert!(
+        slack_turn.payload["final_text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Hello from Slack")
+    );
+    assert_eq!(slack_state.lock().await.stream_finishes.len(), 1);
+
+    // 6. AskUserQuestion & Blocking Hook `/interact` routed to Slack session
     let http_ask = http.clone();
     let base_ask = base_url.clone();
-    let sid_ask = session_id.as_str().to_owned();
+    let sid_ask = slack_sid.as_str().to_owned();
     let ask_task = tokio::spawn(async move {
         mcp_call(
             &http_ask,
@@ -723,9 +883,9 @@ async fn presets_interrupt_ask_user_hook_interact_and_js_plugin_e2e() {
             json!({
                 "session_id": sid_ask,
                 "title": "Pick deploy target",
-                "prompt": "Which environment should we deploy to?",
+                "prompt": "Which environment?",
                 "options": [
-                    { "id": "staging", "label": "Staging", "description": "Safe pre-prod" },
+                    { "id": "staging", "label": "Staging" },
                     { "id": "prod", "label": "Production" }
                 ],
                 "allow_free_text": true,
@@ -734,37 +894,37 @@ async fn presets_interrupt_ask_user_hook_interact_and_js_plugin_e2e() {
         )
         .await
     });
-
-    let q_ev = wait_for_event(&mut events_rx, &session_id, EventKind::QuestionAsked).await;
+    let q_ev = wait_for_event(&mut events_rx, &slack_sid, EventKind::QuestionAsked).await;
     let question_id = q_ev.payload["question_id"].as_str().unwrap().to_owned();
-
-    // Push QuestionAnswered inbound event into the real Node JS IM plugin!
-    let inbound_resp = http
-        .post(format!("{plugin_base}/inbound"))
-        .json(&json!({
-            "type": "question_answered",
-            "platform": "plugin",
-            "session_id": session_id.as_str(),
-            "question_id": question_id,
-            "selected_option_ids": ["staging"],
-            "free_text": "canary 10%",
-            "cancelled": false,
-            "operator": { "kind": "human", "id": "u_plugin_1", "name": "Leo" }
-        }))
-        .send()
+    assert_eq!(slack_state.lock().await.question_cards.len(), 1);
+    slack_state
+        .lock()
         .await
-        .expect("plugin inbound question answer");
-    assert_eq!(inbound_resp.status().as_u16(), 202);
-
-    let answer = ask_task.await.expect("ask task join");
+        .inbound_tx
+        .clone()
+        .unwrap()
+        .send(InboundImEvent::QuestionAnswered {
+            platform: ImPlatform::Slack,
+            session_id: slack_sid.clone(),
+            question_id: question_id.into(),
+            selected_option_ids: vec!["staging".into()],
+            free_text: Some("canary 10%".into()),
+            cancelled: false,
+            operator: Actor {
+                kind: ActorKind::Human,
+                id: "U_LEO".into(),
+                name: "Leo".into(),
+            },
+        })
+        .unwrap();
+    let answer = ask_task.await.unwrap();
     assert_eq!(answer["selected_option_ids"], json!(["staging"]));
     assert_eq!(answer["free_text"], json!("canary 10%"));
-    assert_eq!(answer["cancelled"], json!(false));
 
-    // 5. Bidirectional blocking Hook `/api/v1/internal/hooks/{id}/interact` (Approval)
+    // Blocking Hook `/interact` approval routed to Slack
     let http_hook = http.clone();
     let base_hook = base_url.clone();
-    let sid_hook = session_id.as_str().to_owned();
+    let sid_hook = slack_sid.as_str().to_owned();
     let hook_task = tokio::spawn(async move {
         http_hook
             .post(format!(
@@ -778,58 +938,66 @@ async fn presets_interrupt_ask_user_hook_interact_and_js_plugin_e2e() {
             }))
             .send()
             .await
-            .expect("interact hook request")
+            .unwrap()
             .json::<Value>()
             .await
-            .expect("interact hook json")
+            .unwrap()
     });
-
-    let appr_ev = wait_for_event(&mut events_rx, &session_id, EventKind::ApprovalRequested).await;
+    let appr_ev = wait_for_event(&mut events_rx, &slack_sid, EventKind::ApprovalRequested).await;
     let approval_id = appr_ev.payload["approval_id"].as_str().unwrap().to_owned();
-
-    let inbound_appr = http
-        .post(format!("{plugin_base}/inbound"))
-        .json(&json!({
-            "type": "approval_action",
-            "platform": "plugin",
-            "session_id": session_id.as_str(),
-            "approval_id": approval_id,
-            "option_id": "allow",
-            "operator": { "kind": "human", "id": "u_plugin_1", "name": "Leo" }
-        }))
-        .send()
+    slack_state
+        .lock()
         .await
-        .expect("plugin inbound approval");
-    assert_eq!(inbound_appr.status().as_u16(), 202);
-
-    let hook_resp = hook_task.await.expect("hook interact join");
-    assert_eq!(hook_resp["type"], json!("approval"));
-    assert_eq!(hook_resp["decision"]["option_id"], json!("allow"));
-    assert_eq!(hook_resp["decision"]["cancelled"], json!(false));
-
-    // Verify JS plugin recorded threads, question card update, and structured approval card details
-    let plugin_state: Value = http
-        .get(format!("{plugin_base}/state"))
-        .send()
-        .await
+        .inbound_tx
+        .clone()
         .unwrap()
-        .json()
-        .await
+        .send(InboundImEvent::ApprovalAction {
+            platform: ImPlatform::Slack,
+            session_id: slack_sid.clone(),
+            approval_id: approval_id.into(),
+            option_id: "allow".into(),
+            operator: Actor {
+                kind: ActorKind::Human,
+                id: "U_LEO".into(),
+                name: "Leo".into(),
+            },
+        })
         .unwrap();
-    assert_eq!(plugin_state["threads"].as_array().unwrap().len(), 1);
-    assert_eq!(plugin_state["questions"].as_array().unwrap().len(), 1);
+    let hook_resp = hook_task.await.unwrap();
+    assert_eq!(hook_resp["decision"]["option_id"], json!("allow"));
+
+    // 7. Daemon Restart Self-Healing: simulate daemon restart WITHOUT closing sessions!
+    server.abort();
+    drop(gateway);
+
+    let store_restarted = Arc::new(SqliteStore::open(&db_path).expect("reopen sqlite"));
+    let (feishu_im2, _) =
+        MockImTransport::for_platform(ImPlatform::Feishu, "bot_feishu_1", "worker");
+    let (slack_im2, _) = MockImTransport::for_platform(ImPlatform::Slack, "U_SLACK_BOT", "worker");
+    let gateway2 = SpindleGateway::new_multi(
+        store_restarted.clone(),
+        vec![feishu_im2, slack_im2],
+        Some(ImPlatform::Feishu),
+        vec![Arc::new(AcpRuntime::new())],
+        GatewayConfig {
+            agents,
+            ..GatewayConfig::default()
+        },
+    )
+    .expect("restarted gateway");
+    let report = gateway2.reconcile_on_startup().await.expect("reconcile");
+    assert_eq!(report.reattached, 0);
     assert_eq!(
-        plugin_state["approvals"][0]["spec"]["details"],
-        json!("pnpm db:migrate --dry-run")
+        report.closed, 2,
+        "dead ACP sessions must be closed on daemon restart"
+    );
+    assert!(
+        gateway2
+            .list_sessions(false)
+            .await
+            .expect("list active")
+            .is_empty()
     );
 
-    let _ = mcp_call(
-        &http,
-        &base_url,
-        "spindle_close",
-        json!({ "session_id": session_id.as_str() }),
-    )
-    .await;
-    server.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }

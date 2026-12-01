@@ -3,6 +3,12 @@ use std::sync::LazyLock;
 
 #[derive(serde::Deserialize)]
 pub(crate) struct Messages {
+    pub unavailable_platform: &'static str,
+    pub invalid_attachment: &'static str,
+    pub missing_runtime: &'static str,
+    pub duplicate_runtime: &'static str,
+    pub missing_platform: &'static str,
+    pub duplicate_platform: &'static str,
     pub closed: &'static str,
     pub failed: &'static str,
     pub cancelled: &'static str,

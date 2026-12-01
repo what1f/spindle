@@ -54,9 +54,9 @@ impl SpindleGateway {
     ) -> SpindleResult<()> {
         active.discard_cancelled_updates = false;
         let session = &mut active.session;
+        let im = self.transport(session.thread.platform)?;
         self.set_state(session, SessionState::Working).await?;
-        let card = match self
-            .im
+        let card = match im
             .start_stream_card(&session.thread, &session.title, "")
             .await
         {
@@ -211,13 +211,14 @@ impl SpindleGateway {
                         .await
                         .map(|_| turn.card.message_id().to_owned()),
                     None => {
-                        self.im
+                        self.transport(session.thread.platform)?
                             .post_in_thread(
                                 &session.thread,
                                 OutboundMessage {
                                     text: text.clone(),
                                     mentions: vec![],
                                     author_label: None,
+                                    attachments: vec![],
                                 },
                             )
                             .await
@@ -292,14 +293,7 @@ impl SpindleGateway {
         let message = self.messages().failed;
         let display = match active.turn.take() {
             Some(turn) => turn.card.finish(&session.title, message, "failed").await,
-            None => match self
-                .im
-                .post_status_note(&session.thread, &session.title, message)
-                .await
-            {
-                Ok(id) => self.record_outbound(&session.thread, &id).await,
-                Err(err) => Err(err),
-            },
+            None => self.post_status_note(session, message).await,
         };
         active.approvals.clear();
         active.hook_approvals.clear();
