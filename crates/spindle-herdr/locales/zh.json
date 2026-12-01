@@ -1,0 +1,12 @@
+{
+  "unavailable": "无法与终端通信。",
+  "invalid_ref": "请输入终端名称或地址。",
+  "no_command": "请输入要运行的命令。",
+  "invalid_env": "环境变量名称无效。",
+  "closed": "终端会话已结束。",
+  "approval": "请求批准",
+  "missing_approval": "此请求已失效。",
+  "hook_setup": "无法准备会话。",
+  "failed": "任务失败。",
+  "approval_labels": ["允许 (Enter)", "允许 (y)", "拒绝 (Esc)", "拒绝 (n)"]
+}

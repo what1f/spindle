@@ -1,0 +1,12 @@
+{
+  "unavailable": "Could not communicate with the terminal.",
+  "invalid_ref": "Enter a terminal name or address.",
+  "no_command": "Enter a command to start the session.",
+  "invalid_env": "Invalid environment variable name.",
+  "closed": "The terminal session has ended.",
+  "approval": "Approval requested",
+  "missing_approval": "This request is no longer pending.",
+  "hook_setup": "Could not prepare the session.",
+  "failed": "The task failed.",
+  "approval_labels": ["Allow (Enter)", "Allow (y)", "Reject (Esc)", "Reject (n)"]
+}
