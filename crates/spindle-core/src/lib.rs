@@ -5,17 +5,22 @@ pub mod model;
 pub mod runtime;
 pub mod store;
 pub mod terminal;
+pub mod transcript;
 
 pub use error::{SpindleError, SpindleResult};
-pub use ids::{ApprovalId, EntryId, EventSeq, ImPlatform, SessionId};
+pub use ids::{ApprovalId, EntryId, EventSeq, ImPlatform, QuestionId, SessionId};
 pub use im::{
-    ApprovalCardSpec, BotIdentity, CreateThreadRequest, ImTransport, InboundImEvent,
-    OutboundMessage, StreamCardHandle,
+    ApprovalCardSpec, AskUserQuestionSpec, BotIdentity, CreateThreadRequest, ImTransport,
+    InboundImEvent, OutboundMessage, StreamCardHandle,
 };
 pub use model::{
-    Actor, ActorKind, ApprovalDecision, ApprovalOption, ApprovalRecord, ApprovalStatus,
-    ContextEntry, ContextEntryKind, EventKind, EventQuery, Mention, NewContextEntry, SessionRecord,
+    Actor, ActorKind, AgentPreset, ApprovalDecision, ApprovalOption, ApprovalRecord,
+    ApprovalStatus, ContextEntry, ContextEntryKind, CopyOverrides, EventKind, EventQuery,
+    ImPluginConfig, Mention, NewContextEntry, QuestionAnswer, QuestionOption, SessionRecord,
     SessionState, SpindleEvent, ThreadRef, ThreadTarget,
 };
-pub use runtime::{AgentEvent, AgentRuntime, AgentSessionHandle, RuntimeHookEvent, SpawnAgentSpec};
+pub use runtime::{
+    AgentEvent, AgentRuntime, AgentSessionHandle, RuntimeHookEvent, RuntimeInteractRequest,
+    RuntimeInteractResponse, SpawnAgentSpec,
+};
 pub use store::SpindleStore;

@@ -206,6 +206,7 @@ impl SpindleGateway {
                 )
                 .await
             }
+            InboundImEvent::QuestionAnswered { .. } => Ok(()),
         }
     }
 

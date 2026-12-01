@@ -1,6 +1,6 @@
 use crate::error::SpindleResult;
 use crate::ids::{ApprovalId, SessionId};
-use crate::model::{ApprovalDecision, ApprovalOption};
+use crate::model::{ApprovalDecision, ApprovalOption, QuestionAnswer, QuestionOption};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -62,6 +62,41 @@ pub enum RuntimeHookEvent {
         #[serde(default)]
         summary: Option<String>,
     },
+}
+
+/// Blocking interactive hook request sent to `POST /api/v1/internal/hooks/{id}/interact`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RuntimeInteractRequest {
+    Approval {
+        #[serde(default)]
+        title: Option<String>,
+        summary: String,
+        #[serde(default)]
+        details: Option<String>,
+        #[serde(default)]
+        options: Vec<ApprovalOption>,
+    },
+    AskUser {
+        #[serde(default)]
+        title: Option<String>,
+        prompt: String,
+        #[serde(default)]
+        options: Vec<QuestionOption>,
+        #[serde(default)]
+        multi_select: bool,
+        #[serde(default)]
+        allow_free_text: bool,
+        #[serde(default)]
+        placeholder: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RuntimeInteractResponse {
+    Approval { decision: ApprovalDecision },
+    AskUser { answer: QuestionAnswer },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

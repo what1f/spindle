@@ -138,27 +138,17 @@ pub fn truncate_tail(text: &str, max_chars: usize) -> String {
     format!("...\n{tail}")
 }
 
-/// Default generic approval options for terminal multiplexers when OSC 7501 reports `blocked`.
+/// Default clean semantic approval options for terminal multiplexers when OSC 7501 reports `blocked`.
 pub fn default_terminal_approval_options() -> Vec<ApprovalOption> {
     vec![
         ApprovalOption {
-            option_id: "allow_enter".into(),
-            label: "Allow (Enter)".into(),
+            option_id: "allow".into(),
+            label: "Allow".into(),
             kind: "allow_once".into(),
         },
         ApprovalOption {
-            option_id: "allow_yes".into(),
-            label: "Allow (y)".into(),
-            kind: "allow_once".into(),
-        },
-        ApprovalOption {
-            option_id: "reject_esc".into(),
-            label: "Reject (Esc)".into(),
-            kind: "reject_once".into(),
-        },
-        ApprovalOption {
-            option_id: "reject_no".into(),
-            label: "Reject (n)".into(),
+            option_id: "reject".into(),
+            label: "Reject".into(),
             kind: "reject_once".into(),
         },
     ]
@@ -176,46 +166,59 @@ pub fn extract_latest_assistant_from_jsonl(jsonl: &str) -> Option<String> {
         };
         // Claude Code transcript format: {"type":"assistant","message":{"content":[{"type":"text","text":"..."}]}}
         if v["type"].as_str() == Some("assistant")
-            && let Some(parts) = v["message"]["content"].as_array()
+            && let Some(text) = extract_content_text(&v["message"]["content"])
         {
-            let text: String = parts
-                .iter()
-                .filter_map(|p| {
-                    if p["type"].as_str() == Some("text") {
-                        p["text"].as_str()
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            let text = text.trim();
-            if !text.is_empty() {
-                return Some(text.to_owned());
-            }
+            return Some(text);
+        }
+        // Pi session JSONL format: {"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"..."}]}}
+        if v["type"].as_str() == Some("message")
+            && v["message"]["role"].as_str() == Some("assistant")
+            && let Some(text) = extract_content_text(&v["message"]["content"])
+        {
+            return Some(text);
         }
         // Codex rollout format: {"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"..."}]}}
         if v["type"].as_str() == Some("response_item")
             && v["payload"]["role"].as_str() == Some("assistant")
-            && let Some(parts) = v["payload"]["content"].as_array()
+            && let Some(text) = extract_content_text(&v["payload"]["content"])
         {
-            let text: String = parts
-                .iter()
-                .filter_map(|p| p["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let text = text.trim();
-            if !text.is_empty() {
-                return Some(text.to_owned());
-            }
+            return Some(text);
         }
-        // Generic / Pi format: {"role":"assistant","content":"..."}
-        if v["role"].as_str() == Some("assistant")
-            && let Some(text) = v["content"].as_str().map(str::trim)
+        // Codex event_msg format: {"type":"event_msg","payload":{"type":"agent_message","message":"..."}}
+        if v["type"].as_str() == Some("event_msg")
+            && v["payload"]["type"].as_str() == Some("agent_message")
+            && let Some(text) = v["payload"]["message"].as_str().map(str::trim)
             && !text.is_empty()
         {
             return Some(text.to_owned());
         }
+        // Generic format: {"role":"assistant","content":"..."|[...]}
+        if v["role"].as_str() == Some("assistant")
+            && let Some(text) = extract_content_text(&v["content"])
+        {
+            return Some(text);
+        }
     }
     None
+}
+
+fn extract_content_text(content: &serde_json::Value) -> Option<String> {
+    if let Some(s) = content.as_str().map(str::trim) {
+        return (!s.is_empty()).then(|| s.to_owned());
+    }
+    let parts = content.as_array()?;
+    let joined: String = parts
+        .iter()
+        .filter_map(|p| {
+            let kind = p["type"].as_str();
+            if matches!(kind, Some("text" | "output_text") | None) {
+                p["text"].as_str()
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }

@@ -17,6 +17,7 @@ impl SpindleGateway {
             approval_id: approval_id.clone(),
             title: title.clone(),
             summary: summary.clone(),
+            details: None,
             options: options.clone(),
         };
         let card = self.im.post_approval_card(&session.thread, spec).await;

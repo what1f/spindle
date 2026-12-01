@@ -1,7 +1,8 @@
-use crate::ids::{ApprovalId, EntryId, EventSeq, ImPlatform, SessionId};
+use crate::ids::{ApprovalId, EntryId, EventSeq, ImPlatform, QuestionId, SessionId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -102,6 +103,8 @@ pub enum ContextEntryKind {
     ToolCall,
     ApprovalRequest,
     ApprovalResolution,
+    Question,
+    QuestionAnswer,
     SystemNote,
 }
 
@@ -178,6 +181,77 @@ pub struct ApprovalDecision {
     pub resolved_by: Actor,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionAnswer {
+    pub question_id: QuestionId,
+    #[serde(default)]
+    pub selected_option_ids: Vec<String>,
+    #[serde(default)]
+    pub free_text: Option<String>,
+    #[serde(default)]
+    pub cancelled: bool,
+    pub answered_by: Actor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPreset {
+    pub runtime: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub hooks: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyOverrides {
+    #[serde(default)]
+    pub locale: Option<String>,
+    #[serde(default)]
+    pub approval_title: Option<String>,
+    #[serde(default)]
+    pub allow_label: Option<String>,
+    #[serde(default)]
+    pub reject_label: Option<String>,
+    #[serde(default)]
+    pub question_title: Option<String>,
+    #[serde(default)]
+    pub submit_label: Option<String>,
+    #[serde(default)]
+    pub cancel_label: Option<String>,
+    #[serde(default)]
+    pub input_placeholder: Option<String>,
+    #[serde(default)]
+    pub select_placeholder: Option<String>,
+    #[serde(default)]
+    pub submitted_toast: Option<String>,
+    #[serde(default)]
+    pub open_chat_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImPluginConfig {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub platform: Option<ImPlatform>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
@@ -187,6 +261,9 @@ pub enum EventKind {
     Mentioned,
     ApprovalRequested,
     ApprovalResolved,
+    QuestionAsked,
+    QuestionAnswered,
+    TurnCancelled,
     TurnCompleted,
     SessionFailed,
     SessionClosed,

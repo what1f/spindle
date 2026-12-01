@@ -269,7 +269,8 @@ impl Connection {
                             recent.push_back(message_id.clone());
                         }
                     }
-                    InboundImEvent::ApprovalAction { .. } => {
+                    InboundImEvent::ApprovalAction { .. }
+                    | InboundImEvent::QuestionAnswered { .. } => {
                         response["data"] = json!(STANDARD.encode(cardkit::submitted().to_string()));
                     }
                 }

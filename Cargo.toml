@@ -6,6 +6,7 @@ members = [
     "crates/spindle-herdr",
     "crates/spindle-rex",
     "crates/spindle-im-feishu",
+    "crates/spindle-plugin",
     "crates/spindle-gateway",
     "crates/spindle-cli",
 ]
@@ -23,6 +24,7 @@ spindle-acp = { path = "crates/spindle-acp" }
 spindle-herdr = { path = "crates/spindle-herdr" }
 spindle-rex = { path = "crates/spindle-rex" }
 spindle-im-feishu = { path = "crates/spindle-im-feishu" }
+spindle-plugin = { path = "crates/spindle-plugin" }
 spindle-gateway = { path = "crates/spindle-gateway" }
 
 agent-client-protocol-schema = { version = "1.21.0", default-features = false, features = ["unstable"] }
@@ -42,6 +44,7 @@ thiserror = "2.0"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 url = "2.5"

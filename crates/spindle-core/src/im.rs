@@ -1,6 +1,6 @@
 use crate::error::SpindleResult;
-use crate::ids::{ApprovalId, ImPlatform, SessionId};
-use crate::model::{Actor, ApprovalOption, Mention, ThreadRef, ThreadTarget};
+use crate::ids::{ApprovalId, ImPlatform, QuestionId, SessionId};
+use crate::model::{Actor, ApprovalOption, Mention, QuestionOption, ThreadRef, ThreadTarget};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -40,10 +40,28 @@ pub struct ApprovalCardSpec {
     pub approval_id: ApprovalId,
     pub title: String,
     pub summary: String,
+    #[serde(default)]
+    pub details: Option<String>,
     pub options: Vec<ApprovalOption>,
 }
 
-/// Events delivered from the IM platform (via WebSocket / Socket Mode) into the Gateway.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AskUserQuestionSpec {
+    pub session_id: SessionId,
+    pub question_id: QuestionId,
+    pub title: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default)]
+    pub allow_free_text: bool,
+    #[serde(default)]
+    pub placeholder: Option<String>,
+}
+
+/// Events delivered from the IM platform (via WebSocket / Socket Mode / Plugin stdio) into the Gateway.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InboundImEvent {
@@ -63,6 +81,18 @@ pub enum InboundImEvent {
         session_id: SessionId,
         approval_id: ApprovalId,
         option_id: String,
+        operator: Actor,
+    },
+    QuestionAnswered {
+        platform: ImPlatform,
+        session_id: SessionId,
+        question_id: QuestionId,
+        #[serde(default)]
+        selected_option_ids: Vec<String>,
+        #[serde(default)]
+        free_text: Option<String>,
+        #[serde(default)]
+        cancelled: bool,
         operator: Actor,
     },
 }
@@ -121,6 +151,37 @@ pub trait ImTransport: Send + Sync {
         title: &str,
         resolution_markdown: &str,
     ) -> SpindleResult<()>;
+
+    /// Post an interactive AskUserQuestion card in the thread; returns platform message ID.
+    async fn post_question_card(
+        &self,
+        thread: &ThreadRef,
+        spec: AskUserQuestionSpec,
+    ) -> SpindleResult<String> {
+        let mut lines = vec![format!("**{}**", spec.title), spec.prompt];
+        for opt in &spec.options {
+            lines.push(format!("- {}", opt.label));
+        }
+        self.post_in_thread(
+            thread,
+            OutboundMessage {
+                text: lines.join("\n"),
+                mentions: Vec::new(),
+                author_label: None,
+            },
+        )
+        .await
+    }
+
+    /// Update a question card after it is answered or cancelled.
+    async fn update_question_card(
+        &self,
+        _message_id: &str,
+        _title: &str,
+        _resolution_markdown: &str,
+    ) -> SpindleResult<()> {
+        Ok(())
+    }
 
     /// Optionally update the P2P entry card or thread status on close.
     async fn post_status_note(
