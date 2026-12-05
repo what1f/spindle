@@ -47,7 +47,7 @@ impl SpindleGateway {
             let prompt = spec.prompt.clone();
             let session = &active.session;
             let message_id = self
-                .transport(session.thread.platform)?
+                .transport(&session.thread.platform)?
                 .post_question_card(&session.thread, spec)
                 .await?;
             self.record_outbound(&session.thread, &message_id).await?;
@@ -201,7 +201,7 @@ impl SpindleGateway {
             .await?;
         let update = match pending.message_id {
             Some(id) => {
-                self.transport(active.session.thread.platform)?
+                self.transport(&active.session.thread.platform)?
                     .update_question_card(&active.session.thread, &id, &pending.title, &resolution)
                     .await
             }

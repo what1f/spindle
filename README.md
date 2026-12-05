@@ -7,15 +7,39 @@ Bridge background coding agents (`acp`, `herdr` / `hc`, `rex`) 1:1 to IM threads
 See [ARCHITECTURE.md](ARCHITECTURE.md) for crate boundaries, collaboration semantics, and protocol details.
 
 ```
-spindle-cli -> { spindle-store, spindle-acp, spindle-herdr, spindle-rex, spindle-im-feishu, spindle-im-slack, spindle-im-discord, spindle-gateway } -> spindle-core
+spindle-cli -> { spindle-store, spindle-acp, spindle-herdr, spindle-rex, spindle-im-feishu, spindle-im-slack, spindle-im-discord, spindle-plugin, spindle-gateway } -> spindle-core
 ```
 
 ### Key Capabilities
-- **Native Multi-IM Daemon**: Run **Feishu** (WebSocket + CardKit 2.0), **Slack** (Socket Mode + Block Kit), and **Discord** (Gateway v10 + Components) simultaneously inside one daemon.
+- **Native Multi-IM Daemon + Stdio JSON-RPC Plugins**: Run **Feishu** (WebSocket + CardKit 2.0), **Slack** (Socket Mode + Block Kit), **Discord** (Gateway v10 + Components), and any custom IM platform (`[im.plugins.<name>]` over stdio JSON-RPC 2.0) simultaneously inside one daemon.
 - **Natural `@worker` Triggering with Unread Context Injection**: Side discussions in the thread (without `@worker`) are persisted in SQLite and automatically injected as incremental context on the next `@worker` turn without ever duplicating earlier messages.
 - **Bidirectional File & Image Attachments**: Inbound images/files from Feishu, Slack, and Discord are downloaded locally and passed to the worker; outbound files can be uploaded via `spindle post --attach <file>` or MCP `spindle_post`.
 - **Daemon Restart Self-Healing**: On startup, surviving `herdr`/`rex` terminals are automatically reattached via persisted `runtime_ref`, while dead processes are cleanly reconciled and closed.
 - **Interactive Approval & `AskUserQuestion` Cards**: Native interactive buttons/forms across Feishu, Slack, and Discord, wired both to MCP (`spindle_ask_user`) and to Claude Code's ephemeral bidirectional hook (`PermissionRequest` + `PreToolUse(AskUserQuestion)` via `/api/v1/internal/hooks/{id}/interact`).
+
+## Install
+
+macOS / Linux:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/what1f/spindle/main/install.sh | sh
+```
+
+Windows PowerShell:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/what1f/spindle/main/install.ps1)))
+```
+
+Verify installation:
+
+```bash
+spindle version
+```
+
+### Agent Skill
+
+This repository ships an Agent Skill in [skills/spindle/SKILL.md](skills/spindle/SKILL.md) (with setup and extension references in `skills/spindle/references/`) so any skill-enabled IM bot or coding agent can dispatch and collaborate with Spindle threads out of the box.
 
 ## Quick Start
 
@@ -60,6 +84,11 @@ enabled = true
 # [im.discord]
 # enabled = true
 # default_channel_id = "123456789012345678"
+
+# Optional: custom IM platform bridged over stdio JSON-RPC 2.0 (any language)
+# [im.plugins.telegram]
+# command = "spindle-im-telegram"
+# args = ["--mode", "polling"]
 
 [agents.jimu]
 runtime = "acp"

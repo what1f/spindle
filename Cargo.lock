@@ -1897,6 +1897,7 @@ dependencies = [
  "spindle-im-discord",
  "spindle-im-feishu",
  "spindle-im-slack",
+ "spindle-plugin",
  "spindle-rex",
  "spindle-store",
  "tokio",
@@ -1997,6 +1998,18 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "spindle-plugin"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "spindle-core",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

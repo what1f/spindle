@@ -3,11 +3,12 @@ use serde_json::{Value, json};
 use spindle_acp::AcpRuntime;
 use spindle_core::{
     Actor, ActorKind, AgentPreset, ApprovalCardSpec, AskUserQuestionSpec, Attachment, BotIdentity,
-    CreateThreadRequest, EventKind, ImPlatform, ImTransport, InboundImEvent, Mention,
-    OutboundMessage, SessionId, SpindleEvent, SpindleResult, StreamCardHandle, ThreadRef,
+    CreateThreadRequest, EventKind, ImPlatform, ImPluginConfig, ImTransport, InboundImEvent,
+    Mention, OutboundMessage, SessionId, SpindleEvent, SpindleResult, StreamCardHandle, ThreadRef,
     ThreadTarget,
 };
 use spindle_gateway::{GatewayConfig, SpindleGateway, build_router};
+use spindle_plugin::PluginImTransport;
 use spindle_store::SqliteStore;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -98,7 +99,7 @@ impl StreamCardHandle for MockStreamCard {
 #[async_trait]
 impl ImTransport for MockImTransport {
     fn platform(&self) -> ImPlatform {
-        self.bot.platform
+        self.bot.platform.clone()
     }
 
     async fn bot_identity(&self) -> SpindleResult<BotIdentity> {
@@ -129,7 +130,7 @@ impl ImTransport for MockImTransport {
         };
         let root_message_id = guard.next_msg_id("root_msg");
         Ok(ThreadRef {
-            platform: self.bot.platform,
+            platform: self.bot.platform.clone(),
             chat_id: chat_id.clone(),
             thread_id: format!("thr_{root_message_id}"),
             root_message_id,
@@ -999,5 +1000,162 @@ async fn multi_im_unread_context_attachments_presets_interrupt_ask_user_and_reco
             .is_empty()
     );
 
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn stdio_jsonrpc_custom_im_plugin_e2e() {
+    let tmp = std::env::temp_dir().join(format!("spindle-plugin-e2e-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).expect("create temp dir");
+    let acp_script = write_fake_acp_agent(&tmp);
+    let plugin_script = tmp.join("mock_telegram_plugin.py");
+    std::fs::write(
+        &plugin_script,
+        r#"#!/usr/bin/env python3
+import json, sys
+
+seq = 0
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    method = req.get("method")
+    params = req.get("params") or {}
+    if method == "bot_identity":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"platform": "telegram", "bot_id": "tg_bot_1", "bot_name": "worker"}})
+    elif method == "start_inbound":
+        emit({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "create_thread":
+        seq += 1
+        emit({"jsonrpc": "2.0", "id": rid, "result": {
+            "platform": "telegram",
+            "chat_id": "tg_chat_42",
+            "thread_id": f"tg_thr_{seq}",
+            "root_message_id": f"tg_root_{seq}",
+            "thread_url": "https://t.me/c/42/1",
+            "p2p_entry_message_id": None,
+        }})
+    elif method in ("post_in_thread", "start_stream_card", "post_approval_card", "post_question_card", "post_status_note"):
+        seq += 1
+        emit({"jsonrpc": "2.0", "id": rid, "result": {"message_id": f"tg_msg_{seq}"}})
+    elif method in ("stream_update", "stream_finish", "update_approval_card", "update_question_card"):
+        emit({"jsonrpc": "2.0", "id": rid, "result": {}})
+        if method == "stream_finish" and "ping-plugin" in (params.get("markdown") or ""):
+            emit({
+                "jsonrpc": "2.0",
+                "method": "inbound_event",
+                "params": {
+                    "type": "thread_message",
+                    "platform": "telegram",
+                    "chat_id": "tg_chat_42",
+                    "root_message_id": "tg_root_1",
+                    "thread_id": "tg_thr_1",
+                    "message_id": "tg_user_1",
+                    "sender": {"kind": "human", "id": "tg_u1", "name": "Leo"},
+                    "text": "@worker followup-from-telegram",
+                    "mentions": [{"id": "tg_bot_1", "name": "worker"}],
+                    "attachments": [],
+                },
+            })
+    else:
+        emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "method not found"}})
+"#,
+    )
+    .expect("write plugin script");
+
+    let platform: ImPlatform = "telegram".parse().expect("parse custom platform");
+    let plugin_im: Arc<dyn ImTransport> = Arc::new(
+        PluginImTransport::new(ImPluginConfig {
+            platform: platform.clone(),
+            command: "python3".into(),
+            args: vec![plugin_script.to_string_lossy().into_owned()],
+            env: BTreeMap::new(),
+        })
+        .expect("init plugin transport"),
+    );
+
+    let store = Arc::new(SqliteStore::open(tmp.join("spindle.db")).expect("open sqlite"));
+    let gateway = SpindleGateway::new_multi(
+        store,
+        vec![plugin_im],
+        Some(platform.clone()),
+        vec![Arc::new(AcpRuntime::new())],
+        GatewayConfig {
+            default_agent_command: "python3".into(),
+            default_agent_args: vec![acp_script.to_string_lossy().into_owned()],
+            ..GatewayConfig::default()
+        },
+    )
+    .expect("init gateway");
+    gateway.start().await.expect("start gateway");
+
+    let mut events_rx = gateway.subscribe_events();
+    let session = gateway
+        .spawn_session(spindle_gateway::SpawnRequest {
+            platform: Some(platform.clone()),
+            agent: None,
+            title: Some("Telegram Plugin E2E".into()),
+            target: Some(ThreadTarget::Group {
+                chat_id: "tg_chat_42".into(),
+            }),
+            cwd: tmp.to_string_lossy().into_owned(),
+            runtime: Some("acp".into()),
+            attach_ref: None,
+            enable_hooks: None,
+            command: None,
+            args: None,
+            extra_args: Vec::new(),
+            env: BTreeMap::new(),
+            model: None,
+            prompt: Some("ping-plugin".into()),
+            watch_events: Vec::new(),
+            initiated_by: None,
+            metadata: Value::Null,
+        })
+        .await
+        .expect("spawn on custom plugin platform");
+    assert_eq!(session.thread.platform, platform);
+
+    // Wait for both the initial turn and the inbound follow-up turn triggered by the plugin.
+    let mut turns_done = 0usize;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while turns_done < 2 {
+        let ev = tokio::time::timeout_at(deadline, events_rx.recv())
+            .await
+            .expect("timed out waiting for plugin turns")
+            .expect("event channel closed");
+        if ev.session_id == session.id && ev.kind == EventKind::TurnCompleted {
+            turns_done += 1;
+        }
+    }
+
+    let entries = gateway
+        .get_context(spindle_gateway::ContextQuery {
+            session_id: session.id.clone(),
+            after_entry_id: None,
+            limit: None,
+        })
+        .await
+        .expect("read context");
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.text.contains("followup-from-telegram")),
+        "inbound plugin message should be recorded and processed"
+    );
+
+    gateway
+        .close_session(spindle_gateway::CloseRequest {
+            session_id: session.id.clone(),
+            summary: Some("done".into()),
+        })
+        .await
+        .expect("close session");
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -119,23 +119,44 @@ impl From<&str> for QuestionId {
 pub type EntryId = i64;
 pub type EventSeq = u64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ImPlatform {
     Feishu,
     Slack,
     Discord,
     Mock,
+    /// External IM platform bridged over stdio JSON-RPC 2.0 (e.g. `telegram`, `wecom`).
+    Custom(String),
+}
+
+impl ImPlatform {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Feishu => "feishu",
+            Self::Slack => "slack",
+            Self::Discord => "discord",
+            Self::Mock => "mock",
+            Self::Custom(name) => name.as_str(),
+        }
+    }
 }
 
 impl fmt::Display for ImPlatform {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Feishu => f.write_str("feishu"),
-            Self::Slack => f.write_str("slack"),
-            Self::Discord => f.write_str("discord"),
-            Self::Mock => f.write_str("mock"),
-        }
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for ImPlatform {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ImPlatform {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
     }
 }
 
@@ -143,12 +164,21 @@ impl std::str::FromStr for ImPlatform {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
+        let normalized = s.trim().to_ascii_lowercase();
+        match normalized.as_str() {
             "feishu" | "lark" => Ok(Self::Feishu),
             "slack" => Ok(Self::Slack),
             "discord" => Ok(Self::Discord),
             "mock" => Ok(Self::Mock),
-            other => Err(format!("unknown IM platform: {other}")),
+            "" => Err("IM platform name cannot be empty".into()),
+            other
+                if other.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+                }) =>
+            {
+                Ok(Self::Custom(other.to_owned()))
+            }
+            other => Err(format!("invalid IM platform name: {other}")),
         }
     }
 }

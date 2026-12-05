@@ -22,6 +22,7 @@ spindle-herdr.workspace = true
 spindle-im-discord.workspace = true
 spindle-im-feishu.workspace = true
 spindle-im-slack.workspace = true
+spindle-plugin.workspace = true
 spindle-rex.workspace = true
 spindle-store.workspace = true
 tokio.workspace = true

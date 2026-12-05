@@ -12,11 +12,12 @@ spindle-cli ------+--> spindle-rex ---------+
                   +--> spindle-im-feishu ---+
                   +--> spindle-im-slack ----+
                   +--> spindle-im-discord --+
+                  +--> spindle-plugin ------+
                   +--> spindle-gateway -----+
 ```
 
 ### Hard Architectural Boundaries
-1. `spindle-core` has **zero** network, database, or subprocess dependencies. It owns all domain models (`SessionRecord`, `Attachment`, `AgentPreset`, `CopyOverrides`), IDs (`ImPlatform::{Feishu, Slack, Discord, Mock}`), events, errors, terminal/transcript parsers (`terminal.rs`, `transcript.rs`), and port traits (`SpindleStore`, `AgentRuntime`, `AgentSessionHandle`, `ImTransport`).
+1. `spindle-core` has **zero** network, database, or subprocess dependencies. It owns all domain models (`SessionRecord`, `Attachment`, `AgentPreset`, `CopyOverrides`), IDs (`ImPlatform::{Feishu, Slack, Discord, Mock, Custom(String)}`), events, errors, terminal/transcript parsers (`terminal.rs`, `transcript.rs`), and port traits (`SpindleStore`, `AgentRuntime`, `AgentSessionHandle`, `ImTransport`).
 2. `spindle-gateway` depends **only** on `spindle-core` (plus Axum HTTP/MCP framing). It NEVER depends on concrete store, runtime, or IM crates. All concrete implementations are injected via traits from `spindle-cli` or E2E tests.
 3. Agent runtimes (`spindle-acp`, `spindle-herdr`, `spindle-rex`) implement `AgentRuntime` independently:
    - `spindle-acp` drives direct ACP v1 stdio child processes (`jimu acp`, `claude-code-acp`) with zero external multiplexer dependency.
@@ -26,6 +27,7 @@ spindle-cli ------+--> spindle-rex ---------+
    - **Feishu**: Protobuf WebSocket long connection, reusable dedicated topic groups for P2P targets, CardKit 2.0 streaming, structured approval & `AskUserQuestion` interactive cards, inbound/outbound image & file attachments, sender display-name caching, and `en_us`/`zh_cn` i18n + `CopyOverrides`.
    - **Slack**: Socket Mode WebSocket (immediate `envelope_id` ACK) + Slack Web API, native threads/DMs, throttled `chat.update` streaming, Block Kit approval & `AskUserQuestion` interactive actions, and external file upload / private file download.
    - **Discord**: Gateway v10 WebSocket (heartbeat + resume) + REST v10, channel thread creation + DM entry links, throttled Embed streaming, Action Row / Select Menu / Modal interactive cards, and multipart attachment uploads / CDN downloads.
+   - **External IM Plugins (`spindle-plugin`)**: Language-agnostic stdio JSON-RPC 2.0 bridge implementing `ImTransport` for arbitrary custom platforms (`[im.plugins.<name>]`), routed alongside native transports via `ImPlatform::Custom(String)`.
 5. `spindle-store` implements `SpindleStore` on SQLite (WAL mode) as the persistent Source of Truth for sessions (including `runtime_ref`, `owned_runtime`, and `last_seen_entry_id`), unified context entries, monotonic events, approvals, outbound echo IDs, and dedicated topic groups.
 6. `spindle-cli` is the thin composition root (`spindle` binary): resident multi-IM `daemon` (with PID file lifecycle and macOS `launchd` `service` commands), `init` CLI detector, shorthand preset launcher (`spindle <preset>`), and thin HTTP CLI subcommands.
 

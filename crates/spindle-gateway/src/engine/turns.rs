@@ -54,7 +54,7 @@ impl SpindleGateway {
     ) -> SpindleResult<()> {
         active.discard_cancelled_updates = false;
         let session = &mut active.session;
-        let im = self.transport(session.thread.platform)?;
+        let im = self.transport(&session.thread.platform)?;
         self.set_state(session, SessionState::Working).await?;
         let card = match im
             .start_stream_card(&session.thread, &session.title, "")
@@ -211,7 +211,7 @@ impl SpindleGateway {
                         .await
                         .map(|_| turn.card.message_id().to_owned()),
                     None => {
-                        self.transport(session.thread.platform)?
+                        self.transport(&session.thread.platform)?
                             .post_in_thread(
                                 &session.thread,
                                 OutboundMessage {

@@ -5,7 +5,19 @@ use crate::model::{
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use tokio::sync::mpsc;
+
+/// Configuration for an external IM platform bridged over stdio JSON-RPC 2.0.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImPluginConfig {
+    pub platform: ImPlatform,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotIdentity {

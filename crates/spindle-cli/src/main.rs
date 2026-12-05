@@ -14,13 +14,18 @@ use spindle_herdr::HerdrRuntime;
 use spindle_im_discord::DiscordTransport;
 use spindle_im_feishu::FeishuTransport;
 use spindle_im_slack::SlackTransport;
+use spindle_plugin::PluginImTransport;
 use spindle_rex::RexRuntime;
 use spindle_store::SqliteStore;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Debug, Parser)]
-#[command(name = "spindle", about = "Bridge coding agents to IM threads")]
+#[command(
+    name = "spindle",
+    version,
+    about = "Bridge coding agents to IM threads"
+)]
 struct Cli {
     /// Gateway HTTP base URL for client subcommands.
     #[arg(long, global = true, default_value = "http://127.0.0.1:7841")]
@@ -122,6 +127,8 @@ enum ServiceAction {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Print the spindle CLI version.
+    Version,
     /// Detect installed agent CLIs and generate ~/.config/spindle/config.toml.
     Init {
         /// Overwrite an existing config.toml.
@@ -252,6 +259,7 @@ async fn main() -> Result<()> {
     let http = reqwest::Client::new();
 
     match cli.command {
+        Commands::Version => println!("spindle {}", env!("CARGO_PKG_VERSION")),
         Commands::Init { force, path } => service::run_init(path, force)?,
         Commands::Daemon {
             listen,
@@ -606,6 +614,7 @@ async fn run_daemon(
             config::ImBackendConfig::Feishu(feishu) => Arc::new(FeishuTransport::new(*feishu)?),
             config::ImBackendConfig::Slack(slack) => Arc::new(SlackTransport::new(*slack)?),
             config::ImBackendConfig::Discord(discord) => Arc::new(DiscordTransport::new(*discord)?),
+            config::ImBackendConfig::Plugin(plugin) => Arc::new(PluginImTransport::new(*plugin)?),
         };
         transports.push(transport);
     }
@@ -613,7 +622,7 @@ async fn run_daemon(
     let gateway = SpindleGateway::new_multi(
         store,
         transports,
-        Some(cfg.default_platform),
+        Some(cfg.default_platform.clone()),
         runtimes,
         cfg.gateway,
     )?;

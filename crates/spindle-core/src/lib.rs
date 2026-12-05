@@ -10,8 +10,8 @@ pub mod transcript;
 pub use error::{SpindleError, SpindleResult};
 pub use ids::{ApprovalId, EntryId, EventSeq, ImPlatform, QuestionId, SessionId};
 pub use im::{
-    ApprovalCardSpec, AskUserQuestionSpec, BotIdentity, CreateThreadRequest, ImTransport,
-    InboundImEvent, OutboundMessage, StreamCardHandle,
+    ApprovalCardSpec, AskUserQuestionSpec, BotIdentity, CreateThreadRequest, ImPluginConfig,
+    ImTransport, InboundImEvent, OutboundMessage, StreamCardHandle,
 };
 pub use model::{
     Actor, ActorKind, AgentPreset, ApprovalDecision, ApprovalOption, ApprovalRecord,

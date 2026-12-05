@@ -8,6 +8,7 @@ members = [
     "crates/spindle-im-feishu",
     "crates/spindle-im-slack",
     "crates/spindle-im-discord",
+    "crates/spindle-plugin",
     "crates/spindle-gateway",
     "crates/spindle-cli",
 ]
@@ -27,6 +28,7 @@ spindle-rex = { path = "crates/spindle-rex" }
 spindle-im-feishu = { path = "crates/spindle-im-feishu" }
 spindle-im-slack = { path = "crates/spindle-im-slack" }
 spindle-im-discord = { path = "crates/spindle-im-discord" }
+spindle-plugin = { path = "crates/spindle-plugin" }
 spindle-gateway = { path = "crates/spindle-gateway" }
 
 agent-client-protocol-schema = { version = "1.21.0", default-features = false, features = ["unstable"] }

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use spindle_core::{AgentPreset, CopyOverrides, ImPlatform, ThreadTarget};
+use spindle_core::{AgentPreset, CopyOverrides, ImPlatform, ImPluginConfig, ThreadTarget};
 use spindle_gateway::GatewayConfig;
 use spindle_im_discord::DiscordConfig;
 use spindle_im_feishu::FeishuConfig;
@@ -13,6 +13,7 @@ pub enum ImBackendConfig {
     Feishu(Box<FeishuConfig>),
     Slack(Box<SlackConfig>),
     Discord(Box<DiscordConfig>),
+    Plugin(Box<ImPluginConfig>),
 }
 
 impl ImBackendConfig {
@@ -21,6 +22,7 @@ impl ImBackendConfig {
             Self::Feishu(_) => ImPlatform::Feishu,
             Self::Slack(_) => ImPlatform::Slack,
             Self::Discord(_) => ImPlatform::Discord,
+            Self::Plugin(cfg) => cfg.platform.clone(),
         }
     }
 }
@@ -80,6 +82,19 @@ struct ImSection {
     slack: SlackSection,
     #[serde(default)]
     discord: DiscordSection,
+    #[serde(default)]
+    plugins: BTreeMap<String, PluginSection>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PluginSection {
+    #[serde(default)]
+    enabled: Option<bool>,
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -314,9 +329,36 @@ pub fn load_daemon_config(
         ims.push(ImBackendConfig::Discord(Box::new(discord)));
     }
 
+    // External stdio JSON-RPC IM plugins (`[im.plugins.<name>]`)
+    for (name, plugin) in file_cfg.im.plugins {
+        if plugin.enabled == Some(false) {
+            continue;
+        }
+        let platform: ImPlatform = name
+            .parse()
+            .map_err(|e: String| anyhow::anyhow!("invalid IM plugin name '{name}': {e}"))?;
+        if ims.iter().any(|im| im.platform() == platform) {
+            bail!("duplicate IM platform '{platform}' in [im.plugins.{name}]");
+        }
+        if plugin.command.trim().is_empty() {
+            bail!("[im.plugins.{name}].command cannot be empty");
+        }
+        let mut env: BTreeMap<String, String> = file_env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        env.extend(plugin.env);
+        ims.push(ImBackendConfig::Plugin(Box::new(ImPluginConfig {
+            platform,
+            command: plugin.command,
+            args: plugin.args,
+            env,
+        })));
+    }
+
     if ims.is_empty() {
         bail!(
-            "no IM backend configured; set credentials in {} or env (SPINDLE_WORKER_APP_ID/SECRET, SPINDLE_SLACK_BOT_TOKEN/APP_TOKEN, or SPINDLE_DISCORD_BOT_TOKEN)",
+            "no IM backend configured; set credentials in {} or env (SPINDLE_WORKER_APP_ID/SECRET, SPINDLE_SLACK_BOT_TOKEN/APP_TOKEN, SPINDLE_DISCORD_BOT_TOKEN) or configure [im.plugins.<name>]",
             env_path.display()
         );
     }
@@ -358,7 +400,7 @@ pub fn load_daemon_config(
     let mut gateway = GatewayConfig {
         agents: file_cfg.agents,
         default_agent: file_cfg.default_agent,
-        default_platform: Some(default_platform),
+        default_platform: Some(default_platform.clone()),
         default_target,
         copy: file_cfg.copy,
         ..GatewayConfig::default()
