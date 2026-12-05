@@ -3,7 +3,6 @@ use serde_json::json;
 use spindle_core::{SpawnAgentSpec, SpindleError, SpindleResult};
 use std::{
     fs, io,
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
 };
 
@@ -31,10 +30,10 @@ impl HookDir {
             return Err(SpindleError::InvalidInput(copy().invalid_session.into()));
         }
         let path = std::env::temp_dir().join(name);
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
-            .map_err(hook_error)?;
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&path).map_err(hook_error)?;
         let dir = Self(path);
         spec.env
             .insert("SPINDLE_SESSION_ID".into(), spec.session_id.to_string());
