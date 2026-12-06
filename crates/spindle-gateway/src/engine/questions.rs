@@ -25,9 +25,10 @@ impl SpindleGateway {
                     self.messages().interaction_closed.into(),
                 ));
             }
+            let copy = self.config().copy;
             let title = req
                 .title
-                .or_else(|| self.config.copy.question_title.clone())
+                .or_else(|| copy.question_title.clone())
                 .unwrap_or_else(|| self.messages().question_title.into());
             let allow_free_text = req.allow_free_text || req.options.is_empty();
             let spec = AskUserQuestionSpec {
@@ -38,9 +39,7 @@ impl SpindleGateway {
                 options: req.options,
                 multi_select: req.multi_select,
                 allow_free_text,
-                placeholder: req
-                    .placeholder
-                    .or_else(|| self.config.copy.input_placeholder.clone()),
+                placeholder: req.placeholder.or_else(|| copy.input_placeholder.clone()),
             };
             let mut payload = json!(spec);
             let pending_options = spec.options.clone();
@@ -65,6 +64,12 @@ impl SpindleGateway {
                 .await?;
             self.emit(&session_id, EventKind::QuestionAsked, payload)
                 .await?;
+            self.notify_watchers(
+                &active.session,
+                EventKind::QuestionAsked,
+                self.messages().question_title,
+            )
+            .await;
             active.pending_questions.insert(
                 id.clone(),
                 PendingQuestion {

@@ -7,9 +7,9 @@ use rows::{tag, timestamp};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use spindle_core::{
-    ApprovalDecision, ApprovalId, ApprovalRecord, ContextEntry, EntryId, EventKind, EventQuery,
-    ImPlatform, NewContextEntry, SessionId, SessionRecord, SessionState, SpindleError,
-    SpindleEvent, SpindleResult, SpindleStore,
+    ApprovalDecision, ApprovalId, ApprovalRecord, ContextEntry, ContextEntryKind, EntryId,
+    EventKind, EventQuery, ImPlatform, NewContextEntry, SessionId, SessionRecord, SessionState,
+    SpindleError, SpindleEvent, SpindleResult, SpindleStore,
 };
 use std::{path::Path, sync::Arc};
 use tokio::sync::Mutex;
@@ -67,8 +67,8 @@ impl SpindleStore for SqliteStore {
                 (id, title, runtime_kind, agent_command, cwd, state, platform, chat_id,
                  root_message_id, thread_id, thread_url, p2p_entry_message_id, worker_bot_id,
                  worker_bot_name, runtime_ref, owned_runtime, last_seen_entry_id,
-                 watch_events_json, metadata_json, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 watch_events_json, notify_mentions_json, metadata_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     session.id.0,
                     session.title,
@@ -88,6 +88,7 @@ impl SpindleStore for SqliteStore {
                     i64::from(session.owned_runtime),
                     session.last_seen_entry_id,
                     json!(session.watch_events).to_string(),
+                    json!(session.notify_mentions).to_string(),
                     session.metadata.to_string(),
                     timestamp(session.created_at),
                     timestamp(session.updated_at)
@@ -225,18 +226,30 @@ impl SpindleStore for SqliteStore {
         &self,
         session_id: &SessionId,
         after_entry_id: Option<EntryId>,
+        kinds: &[ContextEntryKind],
         limit: Option<usize>,
     ) -> SpindleResult<Vec<ContextEntry>> {
         let id = session_id.0.clone();
+        let kinds = kinds.to_vec();
         self.run(move |db| {
-            db.prepare(
-                "SELECT * FROM context_entries WHERE session_id = ? AND id > ? ORDER BY id LIMIT ?",
-            )?
-            .query_map(
-                params![id, after_entry_id.unwrap_or(0), sql_limit(limit)],
-                rows::context,
-            )?
-            .collect()
+            let mut sql = String::from(
+                "SELECT * FROM context_entries WHERE session_id = ?1 AND id > ?2",
+            );
+            if !kinds.is_empty() {
+                sql.push_str(" AND kind IN (SELECT value FROM json_each(?3))");
+            }
+            sql.push_str(" ORDER BY id LIMIT ?4");
+            db.prepare(&sql)?
+                .query_map(
+                    params![
+                        id,
+                        after_entry_id.unwrap_or(0),
+                        json!(kinds).to_string(),
+                        sql_limit(limit)
+                    ],
+                    rows::context,
+                )?
+                .collect()
         })
         .await
     }

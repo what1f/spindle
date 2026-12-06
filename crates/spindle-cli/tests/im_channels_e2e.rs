@@ -301,6 +301,7 @@ async fn native_slack_socket_mode_and_gateway_e2e() {
             env: Default::default(),
             prompt: Some("Start Slack check".into()),
             watch_events: Vec::new(),
+            notify_mentions: Vec::new(),
             initiated_by: None,
             metadata: Value::Null,
         })
@@ -632,6 +633,7 @@ async fn native_discord_gateway_v10_and_gateway_e2e() {
             env: Default::default(),
             prompt: Some("Start Discord check".into()),
             watch_events: Vec::new(),
+            notify_mentions: Vec::new(),
             initiated_by: None,
             metadata: Value::Null,
         })

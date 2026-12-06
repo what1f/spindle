@@ -138,7 +138,16 @@ impl ImTransport for FeishuTransport {
                 cardkit::root(&req),
                 req.session_id.as_str(),
             )
-            .await?;
+            .await
+            .map_err(|err| match err {
+                SpindleError::Im(msg) if msg.contains("not a member of the target chat") => {
+                    SpindleError::Im(format!(
+                        "{msg} (chat_id={chat_id}, worker_app_id={})",
+                        self.client.app_id()
+                    ))
+                }
+                other => other,
+            })?;
         let root_message_id = required(&root, "message_id")?;
         let thread_id = field(&root, "thread_id")
             .unwrap_or(&root_message_id)

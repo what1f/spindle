@@ -161,7 +161,13 @@ impl HerdrRuntime {
 }
 
 async fn json_output<T: DeserializeOwned>(cmd: &mut Command) -> SpindleResult<T> {
-    let output = cmd.output().await.map_err(|_| unavailable())?;
+    let output = cmd.output().await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            SpindleError::Runtime(format!("herdr CLI not found in PATH ({e})"))
+        } else {
+            unavailable()
+        }
+    })?;
     if !output.status.success() {
         return Err(unavailable());
     }

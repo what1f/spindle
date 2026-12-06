@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use spindle_core::{
-    Actor, AgentPreset, ApprovalId, Attachment, CopyOverrides, EntryId, EventKind, ImPlatform,
-    Mention, QuestionId, QuestionOption, SessionId, ThreadTarget,
+    Actor, AgentPreset, ApprovalId, Attachment, ContextEntryKind, CopyOverrides, EntryId,
+    EventKind, EventSeq, ImPlatform, Mention, QuestionId, QuestionOption, SessionId, SessionRecord,
+    SpindleEvent, ThreadTarget,
 };
 use std::collections::BTreeMap;
 
@@ -68,6 +69,8 @@ pub struct SpawnRequest {
     pub prompt: Option<String>,
     #[serde(default)]
     pub watch_events: Vec<EventKind>,
+    #[serde(default)]
+    pub notify_mentions: Vec<Mention>,
     #[serde(default)]
     pub initiated_by: Option<Actor>,
     #[serde(default)]
@@ -163,7 +166,29 @@ pub struct ContextQuery {
     #[serde(default)]
     pub after_entry_id: Option<EntryId>,
     #[serde(default)]
+    pub kinds: Vec<ContextEntryKind>,
+    #[serde(default)]
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WaitRequest {
+    pub session_id: SessionId,
+    #[serde(default)]
+    pub after_seq: EventSeq,
+    #[serde(default)]
+    pub kinds: Vec<EventKind>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaitResult {
+    pub timed_out: bool,
+    pub event: Option<SpindleEvent>,
+    pub session: SessionRecord,
+    #[serde(default)]
+    pub last_worker_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

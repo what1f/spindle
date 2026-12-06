@@ -4,7 +4,7 @@ use crate::engine::*;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use spindle_core::{EventKind, EventQuery, SpindleError};
+use spindle_core::{ContextEntryKind, EventKind, EventQuery, SpindleError};
 use std::sync::Arc;
 
 #[derive(Default, Deserialize)]
@@ -68,9 +68,13 @@ async fn request(gateway: &Arc<SpindleGateway>, body: Value) -> Value {
             match call(gateway, name, args).await {
                 Ok(value) => tool_result(value, false),
                 Err(CallError::Params(message)) => return error(id.clone(), -32602, &message),
-                Err(CallError::Domain(err)) => {
-                    tool_result(json!({"error":crate::http::public_message(&err)}), true)
-                }
+                Err(CallError::Domain(err)) => tool_result(
+                    json!({
+                        "error": crate::http::public_message(&err),
+                        "code": crate::http::error_code(&err),
+                    }),
+                    true,
+                ),
             }
         }
         _ => return error(id.clone(), -32601, "Method not found"),
@@ -128,6 +132,7 @@ async fn call(gateway: &Arc<SpindleGateway>, name: &str, input: Value) -> Result
         "spindle_approve" => output(gateway.approve(args(input)?).await?),
         "spindle_context" => output(gateway.get_context(args(input)?).await?),
         "spindle_events" => output(gateway.query_events(args::<EventQuery>(input)?).await?),
+        "spindle_wait" => output(gateway.wait_for_event(args(input)?).await?),
         "spindle_sessions" => output(
             gateway
                 .list_sessions(args::<SessionsQuery>(input)?.include_closed)
@@ -146,6 +151,10 @@ fn tool_schemas() -> Value {
     let kinds = json!({"type":"array","items":{"type":"string","enum":[EventKind::SessionCreated,
         EventKind::StateChanged, EventKind::MessagePosted, EventKind::Mentioned, EventKind::ApprovalRequested,
         EventKind::ApprovalResolved, EventKind::QuestionAsked, EventKind::QuestionAnswered, EventKind::TurnCancelled, EventKind::TurnCompleted, EventKind::SessionFailed, EventKind::SessionClosed]}});
+    let context_kinds = json!({"type":"array","items":{"type":"string","enum":[
+        ContextEntryKind::Message, ContextEntryKind::ToolCall, ContextEntryKind::ApprovalRequest,
+        ContextEntryKind::ApprovalResolution, ContextEntryKind::Question,
+        ContextEntryKind::QuestionAnswer, ContextEntryKind::SystemNote]}});
     let actor = json!({"type":"object","properties":{"kind":{"enum":["human","host_bot","worker_agent","system"]},
         "id":string,"name":string},"required":["kind","id","name"]});
     let mention = json!({"type":"object","properties":{"id":string,"name":string,"is_worker":boolean},"required":["id","name"]});
@@ -187,7 +196,8 @@ fn tool_schemas() -> Value {
             "cwd":string,"runtime":{"type":"string","enum":["acp","herdr","rex"]},
             "attach_ref":string,"enable_hooks":boolean,
             "command":string,"args":strings,"extra_args":strings,"model":string,"env":{"type":"object","additionalProperties":string},
-            "prompt":string,"watch_events":kinds,"initiated_by":actor,"metadata":{}}),
+            "prompt":string,"watch_events":kinds,"notify_mentions":{"type":"array","items":mention},
+            "initiated_by":actor,"metadata":{}}),
             &["cwd"]
         ),
         tool(
@@ -206,8 +216,8 @@ fn tool_schemas() -> Value {
         ),
         tool(
             "spindle_context",
-            "Read a session's context in order.",
-            json!({"session_id":string,"after_entry_id":{"type":"integer"},"limit":limit}),
+            "Read a session's context in order. Pass kinds=[\"message\"] to omit tool call noise.",
+            json!({"session_id":string,"after_entry_id":{"type":"integer"},"kinds":context_kinds,"limit":limit}),
             &["session_id"]
         ),
         tool(
@@ -216,6 +226,12 @@ fn tool_schemas() -> Value {
             json!({"session_id":string,"after_seq":limit,
             "kinds":kinds,"limit":limit}),
             &[]
+        ),
+        tool(
+            "spindle_wait",
+            "Wait until a session emits a matching event (defaults to turn_completed, approval_requested, question_asked, session_failed, session_closed) and return the event, current session state, and latest worker reply.",
+            json!({"session_id":string,"after_seq":limit,"kinds":kinds,"timeout_secs":limit}),
+            &["session_id"]
         ),
         tool(
             "spindle_sessions",

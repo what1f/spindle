@@ -76,7 +76,16 @@ impl AgentRuntime for AcpRuntime {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| SpindleError::Runtime(e.to_string()))?;
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    SpindleError::Runtime(format!(
+                        "Command '{}' not found in PATH ({e}); check agent command or reinstall daemon service",
+                        spec.command
+                    ))
+                } else {
+                    SpindleError::Runtime(format!("Failed to spawn '{}': {e}", spec.command))
+                }
+            })?;
         let stderr = child.stderr.take().expect("piped stderr");
         let stderr_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).split(b'\n');

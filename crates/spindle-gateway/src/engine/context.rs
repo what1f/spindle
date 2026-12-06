@@ -10,7 +10,12 @@ impl SpindleGateway {
     ) -> SpindleResult<String> {
         let unread = self
             .store
-            .list_context(&session.id, Some(session.last_seen_entry_id), None)
+            .list_context(
+                &session.id,
+                Some(session.last_seen_entry_id),
+                &[ContextEntryKind::Message],
+                None,
+            )
             .await?;
         let mut prompt = String::new();
         for entry in unread

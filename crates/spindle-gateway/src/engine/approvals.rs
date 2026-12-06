@@ -63,7 +63,14 @@ impl SpindleGateway {
         self.set_state(&mut active.session, SessionState::Blocked)
             .await?;
         self.emit(&active.session.id, EventKind::ApprovalRequested, payload)
-            .await
+            .await?;
+        self.notify_watchers(
+            &active.session,
+            EventKind::ApprovalRequested,
+            self.messages().approval_title,
+        )
+        .await;
+        Ok(())
     }
 
     pub async fn approve(self: &Arc<Self>, req: ApproveRequest) -> SpindleResult<()> {
@@ -229,7 +236,7 @@ impl SpindleGateway {
                             self.messages().interaction_closed.into(),
                         ));
                     }
-                    let copy = &self.config.copy;
+                    let copy = self.config().copy;
                     if options.is_empty() {
                         options = terminal::default_terminal_approval_options();
                         for option in &mut options {

@@ -44,10 +44,10 @@ spindle-cli ------+--> spindle-rex ---------+
 
 ## MCP & HTTP Surfaces
 Single resident daemon listens on local HTTP (default `127.0.0.1:7841`):
-- `POST /mcp`: Streamable HTTP MCP JSON-RPC 2.0 endpoint exposing `spindle_agents`, `spindle_spawn`, `spindle_post`, `spindle_cancel`, `spindle_approve`, `spindle_ask_user`, `spindle_context`, `spindle_events`, `spindle_sessions`, `spindle_close`.
+- `POST /mcp`: Streamable HTTP MCP JSON-RPC 2.0 endpoint exposing `spindle_agents`, `spindle_spawn`, `spindle_post`, `spindle_cancel`, `spindle_approve`, `spindle_ask_user`, `spindle_context`, `spindle_events`, `spindle_wait`, `spindle_sessions`, `spindle_close`.
 - HTTP REST & SSE:
-  - `GET /api/v1/health`, `GET /api/v1/agents`
+  - `GET /api/v1/health`, `POST /api/v1/reload`, `GET /api/v1/agents`
   - `POST /api/v1/sessions`, `GET /api/v1/sessions`, `GET /api/v1/sessions/:id`
   - `POST /api/v1/sessions/:id/post`, `POST /api/v1/sessions/:id/cancel`, `POST /api/v1/sessions/:id/approve`, `POST /api/v1/sessions/:id/ask`, `POST /api/v1/sessions/:id/answer`, `POST /api/v1/sessions/:id/close`
-  - `GET /api/v1/sessions/:id/context`, `GET /api/v1/events` (JSON / SSE)
+  - `GET /api/v1/sessions/:id/context`, `GET /api/v1/sessions/:id/wait`, `GET /api/v1/events` (JSON / SSE)
   - `POST /api/v1/internal/hooks/:id`, `POST /api/v1/internal/hooks/:id/interact`

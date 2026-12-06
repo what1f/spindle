@@ -1,5 +1,9 @@
-use crate::config::{default_config_dir, default_config_file, default_pid_path};
+use crate::config::{
+    default_config_dir, default_config_file, default_env_file, default_pid_path, load_daemon_config,
+};
 use anyhow::{Context, Result, bail};
+use serde_json::json;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -175,9 +179,102 @@ fn pid_alive(pid: u32) -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn build_daemon_path(home: Option<&str>) -> String {
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |dir: String| {
+        if !dir.is_empty() && seen.insert(dir.clone()) {
+            entries.push(dir);
+        }
+    };
+    if let Ok(current) = std::env::var("PATH") {
+        for part in current.split(':') {
+            push(part.trim().to_owned());
+        }
+    }
+    if let Some(home) = home {
+        push(format!("{home}/.local/bin"));
+        push(format!("{home}/.cargo/bin"));
+    }
+    for standard in [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ] {
+        push(standard.to_owned());
+    }
+    entries.join(":")
+}
+
+fn launchd_service_loaded() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let Ok(domain) = gui_domain() else {
+        return false;
+    };
+    Command::new("launchctl")
+        .args(["print", &format!("{domain}/{LAUNCHD_LABEL}")])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+fn read_plist_listen(plist_path: &Path) -> Option<String> {
+    let content = std::fs::read_to_string(plist_path).ok()?;
+    let after = content.split("<string>--listen</string>").nth(1)?;
+    let start = after.find("<string>")? + "<string>".len();
+    let rest = &after[start..];
+    let end = rest.find("</string>")?;
+    let val = rest[..end].trim();
+    (!val.is_empty()).then(|| val.to_owned())
+}
+
 pub async fn stop_daemon() -> Result<()> {
     let pid_path = default_pid_path();
-    let Some(pid) = read_pid(&pid_path)? else {
+    let initial_pid = read_pid(&pid_path)?;
+    if cfg!(target_os = "macos") && launchd_service_loaded() {
+        let domain = gui_domain()?;
+        let plist_path = launchd_plist_path()?;
+        let target = format!("{domain}/{LAUNCHD_LABEL}");
+        let status = if plist_path.exists() {
+            Command::new("launchctl")
+                .args(["bootout", &domain, &plist_path.to_string_lossy()])
+                .status()
+        } else {
+            Command::new("launchctl").args(["bootout", &target]).status()
+        }
+        .context("failed to invoke launchctl bootout")?;
+        if !status.success() {
+            bail!("launchctl bootout failed for {LAUNCHD_LABEL}");
+        }
+        if let Some(pid) = initial_pid {
+            for _ in 0..30 {
+                if !pid_alive(pid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        let _ = std::fs::remove_file(&pid_path);
+        println!(
+            "Stopped launchd service {LAUNCHD_LABEL} (run `spindle service restart` to start it again)."
+        );
+        return Ok(());
+    }
+    let Some(pid) = initial_pid else {
         println!("Spindle daemon is not running (no PID file).");
         return Ok(());
     };
@@ -235,6 +332,12 @@ pub fn service_install(listen: &str) -> Result<()> {
     let log_dir = default_config_dir();
     std::fs::create_dir_all(&log_dir)?;
     let log_path = log_dir.join("daemon.log");
+    let home = std::env::var("HOME").ok();
+    let daemon_path = build_daemon_path(home.as_deref());
+    let home_entry = home
+        .as_deref()
+        .map(|h| format!("\n        <key>HOME</key>\n        <string>{}</string>", xml_escape(h)))
+        .unwrap_or_default();
 
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -248,8 +351,13 @@ pub fn service_install(listen: &str) -> Result<()> {
         <string>{}</string>
         <string>daemon</string>
         <string>--listen</string>
-        <string>{listen}</string>
+        <string>{}</string>
     </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>{}</string>{home_entry}
+    </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -261,9 +369,11 @@ pub fn service_install(listen: &str) -> Result<()> {
 </dict>
 </plist>
 "#,
-        exe.display(),
-        log_path.display(),
-        log_path.display(),
+        xml_escape(&exe.display().to_string()),
+        xml_escape(listen),
+        xml_escape(&daemon_path),
+        xml_escape(&log_path.display().to_string()),
+        xml_escape(&log_path.display().to_string()),
     );
     std::fs::write(&plist_path, plist)?;
 
@@ -282,6 +392,187 @@ pub fn service_install(listen: &str) -> Result<()> {
         "Installed and started launchd service {LAUNCHD_LABEL} ({})",
         plist_path.display()
     );
+    Ok(())
+}
+
+pub fn service_restart(listen: Option<&str>) -> Result<()> {
+    if !cfg!(target_os = "macos") {
+        bail!("launchd service restart is supported on macOS only");
+    }
+    let plist_path = launchd_plist_path()?;
+    let effective_listen = listen
+        .map(str::to_owned)
+        .or_else(|| read_plist_listen(&plist_path))
+        .unwrap_or_else(|| "127.0.0.1:7841".to_owned());
+    service_install(&effective_listen)
+}
+
+fn command_available(cmd: &str) -> bool {
+    if cmd.trim().is_empty() {
+        return false;
+    }
+    let path = Path::new(cmd);
+    if path.components().count() > 1 {
+        return path.is_file();
+    }
+    which_exists(cmd)
+}
+
+pub async fn run_doctor(endpoint: &str, json_out: bool) -> Result<()> {
+    let cfg_path = default_config_file();
+    let env_path = default_env_file();
+    let listen = endpoint
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/')
+        .to_owned();
+
+    let mut checks = Vec::new();
+    let mut ok = true;
+
+    let daemon_cfg = load_daemon_config(listen, None, Some(cfg_path.clone()), Some(env_path.clone()));
+    match &daemon_cfg {
+        Ok(cfg) => {
+            let platforms: Vec<String> = cfg.ims.iter().map(|i| i.platform().to_string()).collect();
+            checks.push(json!({
+                "check": "config",
+                "ok": true,
+                "config_file": cfg_path.display().to_string(),
+                "env_file": env_path.display().to_string(),
+                "platforms": platforms,
+                "default_platform": cfg.default_platform.to_string(),
+                "agents": cfg.gateway.agents.keys().cloned().collect::<Vec<_>>(),
+            }));
+            for (name, preset) in &cfg.gateway.agents {
+                let cmd_ok = command_available(&preset.command);
+                if !cmd_ok {
+                    ok = false;
+                }
+                checks.push(json!({
+                    "check": format!("agent:{name}"),
+                    "ok": cmd_ok,
+                    "runtime": preset.runtime,
+                    "command": preset.command,
+                }));
+            }
+            let needs_hc = cfg.default_runtime == "herdr"
+                || cfg.gateway.agents.values().any(|p| p.runtime == "herdr");
+            if needs_hc {
+                let hc_ok = command_available(&cfg.hc_bin);
+                if !hc_ok {
+                    ok = false;
+                }
+                checks.push(json!({"check": "runtime:herdr", "ok": hc_ok, "command": cfg.hc_bin}));
+            }
+            let needs_rex = cfg.default_runtime == "rex"
+                || cfg.gateway.agents.values().any(|p| p.runtime == "rex");
+            if needs_rex {
+                let rex_ok = command_available(&cfg.rex_bin);
+                if !rex_ok {
+                    ok = false;
+                }
+                checks.push(json!({"check": "runtime:rex", "ok": rex_ok, "command": cfg.rex_bin}));
+            }
+        }
+        Err(err) => {
+            ok = false;
+            checks.push(json!({
+                "check": "config",
+                "ok": false,
+                "error": err.to_string(),
+            }));
+        }
+    }
+
+    if cfg!(target_os = "macos") {
+        let plist_path = launchd_plist_path().ok();
+        let installed = plist_path.as_ref().is_some_and(|p| p.exists());
+        let has_path = plist_path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .is_some_and(|s| s.contains("<key>EnvironmentVariables</key>") && s.contains("<key>PATH</key>"));
+        let loaded = launchd_service_loaded();
+        let plist_ok = !installed || has_path;
+        if !plist_ok {
+            ok = false;
+        }
+        checks.push(json!({
+            "check": "launchd",
+            "ok": plist_ok,
+            "installed": installed,
+            "loaded": loaded,
+            "has_path": has_path,
+            "hint": if installed && !has_path {
+                Some("Run `spindle service restart` to inject PATH into launchd plist")
+            } else {
+                None
+            },
+        }));
+    }
+
+    let health = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()?
+        .get(format!("{}/api/v1/health", endpoint.trim_end_matches('/')))
+        .send()
+        .await;
+    match health {
+        Ok(resp) if resp.status().is_success() => {
+            let body: serde_json::Value = resp.json().await.unwrap_or_else(|_| json!({}));
+            checks.push(json!({
+                "check": "daemon",
+                "ok": true,
+                "endpoint": endpoint,
+                "health": body,
+            }));
+        }
+        Ok(resp) => {
+            ok = false;
+            checks.push(json!({
+                "check": "daemon",
+                "ok": false,
+                "endpoint": endpoint,
+                "error": format!("HTTP {}", resp.status()),
+            }));
+        }
+        Err(err) => {
+            ok = false;
+            checks.push(json!({
+                "check": "daemon",
+                "ok": false,
+                "endpoint": endpoint,
+                "error": err.to_string(),
+            }));
+        }
+    }
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({"ok": ok, "checks": checks}))?
+        );
+    } else {
+        for item in &checks {
+            let mark = if item["ok"].as_bool() == Some(true) {
+                "✓"
+            } else {
+                "✗"
+            };
+            let name = item["check"].as_str().unwrap_or("check");
+            if let Some(err) = item["error"].as_str() {
+                println!("{mark} {name}: {err}");
+            } else if let Some(hint) = item["hint"].as_str() {
+                println!("{mark} {name}: {hint}");
+            } else if let Some(cmd) = item["command"].as_str() {
+                println!("{mark} {name} ({cmd})");
+            } else {
+                println!("{mark} {name}");
+            }
+        }
+    }
+    if !ok {
+        bail!("doctor found issues");
+    }
     Ok(())
 }
 

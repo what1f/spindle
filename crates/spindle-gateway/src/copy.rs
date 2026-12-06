@@ -9,6 +9,7 @@ pub(crate) struct Messages {
     pub duplicate_runtime: &'static str,
     pub missing_platform: &'static str,
     pub duplicate_platform: &'static str,
+    pub done: &'static str,
     pub closed: &'static str,
     pub failed: &'static str,
     pub cancelled: &'static str,

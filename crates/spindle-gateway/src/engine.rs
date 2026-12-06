@@ -9,8 +9,11 @@ use chrono::Utc;
 use serde_json::{Value, json};
 use spindle_core::*;
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
+use std::time::Duration;
 use tokio::sync::{Mutex, OnceCell, RwLock, broadcast, mpsc, oneshot};
+
+pub type ConfigReloader = Arc<dyn Fn(bool) -> SpindleResult<Option<GatewayConfig>> + Send + Sync>;
 
 pub use reconcile::ReconcileReport;
 pub use requests::*;
@@ -68,7 +71,8 @@ pub struct SpindleGateway {
     default_runtime: String,
     runtimes: HashMap<String, Arc<dyn AgentRuntime>>,
     ims: HashMap<ImPlatform, Arc<dyn ImTransport>>,
-    config: GatewayConfig,
+    config: StdRwLock<GatewayConfig>,
+    config_reloader: StdRwLock<Option<ConfigReloader>>,
     events_tx: broadcast::Sender<SpindleEvent>,
 }
 
@@ -174,7 +178,8 @@ impl SpindleGateway {
             ims,
             default_platform,
             platforms,
-            config,
+            config: StdRwLock::new(config),
+            config_reloader: StdRwLock::new(None),
             events_tx,
             active: RwLock::default(),
             recovery: Mutex::new(()),
@@ -206,20 +211,77 @@ impl SpindleGateway {
         &self.ims[&self.default_platform]
     }
 
-    pub fn config(&self) -> &GatewayConfig {
-        &self.config
+    pub fn config(&self) -> GatewayConfig {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_config_reloader(&self, reloader: ConfigReloader) {
+        *self
+            .config_reloader
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(reloader);
+    }
+
+    pub fn reload_config(&self) -> SpindleResult<Value> {
+        let reloader = self
+            .config_reloader
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(reloader) = reloader
+            && let Some(next) = reloader(true)?
+        {
+            *self.config.write().unwrap_or_else(|e| e.into_inner()) = next;
+        }
+        Ok(self.agents_snapshot())
+    }
+
+    fn refresh_config_if_changed(&self) {
+        let reloader = self
+            .config_reloader
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(reloader) = reloader {
+            match reloader(false) {
+                Ok(Some(next)) => {
+                    *self.config.write().unwrap_or_else(|e| e.into_inner()) = next;
+                    tracing::info!("reloaded spindle config");
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to auto-reload spindle config");
+                }
+            }
+        }
     }
 
     fn messages(&self) -> &'static crate::copy::Messages {
-        crate::copy::text(self.config.copy.locale.as_deref())
+        let locale = self
+            .config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .copy
+            .locale
+            .clone();
+        crate::copy::text(locale.as_deref())
+    }
+
+    fn agents_snapshot(&self) -> Value {
+        let config = self.config.read().unwrap_or_else(|e| e.into_inner());
+        // The launch environment can contain credentials.
+        let agents: serde_json::Map<_, _> = config.agents.iter().map(|(name, p)| {
+            (name.clone(), json!({"runtime":p.runtime,"command":p.command,"args":p.args,"model":p.model,"hooks":p.hooks}))
+        }).collect();
+        json!({"default_agent": config.default_agent, "agents": agents})
     }
 
     pub fn list_agents(&self) -> Value {
-        // The launch environment can contain credentials.
-        let agents: serde_json::Map<_, _> = self.config.agents.iter().map(|(name, p)| {
-            (name.clone(), json!({"runtime":p.runtime,"command":p.command,"args":p.args,"model":p.model,"hooks":p.hooks}))
-        }).collect();
-        json!({"default_agent": self.config.default_agent, "agents": agents})
+        self.refresh_config_if_changed();
+        self.agents_snapshot()
     }
 
     fn transport(&self, platform: &ImPlatform) -> SpindleResult<&dyn ImTransport> {
@@ -431,16 +493,21 @@ impl SpindleGateway {
         self: &Arc<Self>,
         mut req: SpawnRequest,
     ) -> SpindleResult<SessionRecord> {
+        self.refresh_config_if_changed();
+        let config = self.config();
         let preset =
             if let Some(name) = &req.agent {
-                Some(self.config.agents.get_key_value(name).ok_or_else(|| {
-                    SpindleError::NotFound(self.messages().agent_not_found.into())
+                Some(config.agents.get_key_value(name).ok_or_else(|| {
+                    SpindleError::NotFound(format!(
+                        "{}: '{name}' (run `spindle agents` to list presets)",
+                        self.messages().agent_not_found
+                    ))
                 })?)
             } else if req.runtime.is_none() && req.command.is_none() && req.attach_ref.is_none() {
-                self.config
+                config
                     .default_agent
                     .as_ref()
-                    .and_then(|name| self.config.agents.get_key_value(name))
+                    .and_then(|name| config.agents.get_key_value(name))
             } else {
                 None
             };
@@ -467,7 +534,7 @@ impl SpindleGateway {
         let target = req
             .target
             .as_ref()
-            .or(self.config.default_target.as_ref())
+            .or(config.default_target.as_ref())
             .ok_or_else(|| SpindleError::InvalidInput(self.messages().missing_target.into()))?;
         let is_default_acp = runtime.kind() == "acp";
         let mut args = match preset {
@@ -476,7 +543,7 @@ impl SpindleGateway {
                 && is_default_acp
                 && req.args.as_ref().is_none_or(Vec::is_empty) =>
             {
-                self.config.default_agent_args.clone()
+                config.default_agent_args.clone()
             }
             None => req.args.unwrap_or_default(),
         };
@@ -486,7 +553,7 @@ impl SpindleGateway {
             .or_else(|| preset.map(|p| p.command.clone()))
             .unwrap_or_else(|| {
                 if is_default_acp {
-                    self.config.default_agent_command.clone()
+                    config.default_agent_command.clone()
                 } else {
                     String::new()
                 }
@@ -517,15 +584,12 @@ impl SpindleGateway {
             });
         let platform = req
             .platform
-            .or_else(|| self.config.default_platform.clone())
+            .or_else(|| config.default_platform.clone())
             .unwrap_or_else(|| self.default_platform.clone());
         let bot = self.bot(&platform).await?;
         let id = SessionId::new();
-        let thread = self
-            .create_thread(&platform, target, &title, req.prompt.clone(), &id)
-            .await?;
         let hook_endpoint = if enable_hooks {
-            self.config
+            config
                 .hook_base_url
                 .as_deref()
                 .map(|base| format!("{}/api/v1/internal/hooks/{id}", base.trim_end_matches('/')))
@@ -543,7 +607,7 @@ impl SpindleGateway {
                 .or_else(|| preset.and_then(|p| p.model.clone()))
                 .or_else(|| {
                     if is_default_acp {
-                        self.config.default_model.clone()
+                        config.default_model.clone()
                     } else {
                         None
                     }
@@ -553,8 +617,20 @@ impl SpindleGateway {
             enable_hooks,
             hook_endpoint,
         };
+        // Start the local worker before posting the IM thread root card so runtime
+        // startup failures (e.g. missing command/PATH) never leave orphan IM threads.
         let (tx, rx) = mpsc::unbounded_channel();
         let handle = runtime.spawn(spec, tx).await?;
+        let thread = match self
+            .create_thread(&platform, target, &title, req.prompt.clone(), &id)
+            .await
+        {
+            Ok(thread) => thread,
+            Err(err) => {
+                let _ = handle.close().await;
+                return Err(err);
+            }
+        };
         let runtime_meta = handle.metadata();
         let metadata = match (req.metadata, runtime_meta) {
             (Value::Null, rt) => rt,
@@ -584,6 +660,7 @@ impl SpindleGateway {
             worker_bot_id: bot.bot_id.clone(),
             worker_bot_name: bot.bot_name.clone(),
             watch_events: req.watch_events,
+            notify_mentions: req.notify_mentions,
             metadata,
             created_at: now,
             updated_at: now,
@@ -786,12 +863,173 @@ impl SpindleGateway {
 
     pub async fn get_context(&self, query: ContextQuery) -> SpindleResult<Vec<ContextEntry>> {
         self.store
-            .list_context(&query.session_id, query.after_entry_id, query.limit)
+            .list_context(
+                &query.session_id,
+                query.after_entry_id,
+                &query.kinds,
+                query.limit,
+            )
             .await
     }
 
     pub async fn query_events(&self, query: EventQuery) -> SpindleResult<Vec<SpindleEvent>> {
         self.store.query_events(query).await
+    }
+
+    pub async fn wait_for_event(&self, req: WaitRequest) -> SpindleResult<WaitResult> {
+        let initial = self.require_session(&req.session_id).await?;
+        let kinds = if !req.kinds.is_empty() {
+            req.kinds
+        } else if !initial.watch_events.is_empty() {
+            initial.watch_events
+        } else {
+            vec![
+                EventKind::TurnCompleted,
+                EventKind::ApprovalRequested,
+                EventKind::QuestionAsked,
+                EventKind::SessionFailed,
+                EventKind::SessionClosed,
+            ]
+        };
+
+        // Subscribe before reading the durable log so no event between query and await is missed.
+        let mut rx = self.subscribe_events();
+        let mut cursor = req.after_seq;
+        if let Some(event) = self
+            .store
+            .query_events(EventQuery {
+                session_id: Some(req.session_id.clone()),
+                after_seq: cursor,
+                kinds: kinds.clone(),
+                limit: Some(1),
+            })
+            .await?
+            .into_iter()
+            .next()
+        {
+            return self.build_wait_result(false, Some(event), &req.session_id).await;
+        }
+        if initial.state == SessionState::Closed {
+            return self.build_wait_result(false, None, &req.session_id).await;
+        }
+
+        let deadline = req
+            .timeout_secs
+            .map(|secs| tokio::time::Instant::now() + Duration::from_secs(secs));
+        loop {
+            let next = match deadline {
+                Some(until) => match tokio::time::timeout_at(until, rx.recv()).await {
+                    Ok(item) => item,
+                    Err(_) => {
+                        return self.build_wait_result(true, None, &req.session_id).await;
+                    }
+                },
+                None => rx.recv().await,
+            };
+            match next {
+                Ok(event) => {
+                    if event.session_id == req.session_id
+                        && event.seq > cursor
+                        && kinds.contains(&event.kind)
+                    {
+                        return self
+                            .build_wait_result(false, Some(event), &req.session_id)
+                            .await;
+                    }
+                    if event.session_id == req.session_id && event.seq > cursor {
+                        cursor = event.seq;
+                        if event.kind == EventKind::SessionClosed {
+                            return self.build_wait_result(false, None, &req.session_id).await;
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if let Some(event) = self
+                        .store
+                        .query_events(EventQuery {
+                            session_id: Some(req.session_id.clone()),
+                            after_seq: cursor,
+                            kinds: kinds.clone(),
+                            limit: Some(1),
+                        })
+                        .await?
+                        .into_iter()
+                        .next()
+                    {
+                        return self
+                            .build_wait_result(false, Some(event), &req.session_id)
+                            .await;
+                    }
+                    let current = self.require_session(&req.session_id).await?;
+                    if current.state == SessionState::Closed {
+                        return self.build_wait_result(false, None, &req.session_id).await;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    return self.build_wait_result(false, None, &req.session_id).await;
+                }
+            }
+        }
+    }
+
+    async fn build_wait_result(
+        &self,
+        timed_out: bool,
+        event: Option<SpindleEvent>,
+        session_id: &SessionId,
+    ) -> SpindleResult<WaitResult> {
+        let session = self.require_session(session_id).await?;
+        let messages = self
+            .store
+            .list_context(session_id, None, &[ContextEntryKind::Message], None)
+            .await?;
+        let last_worker_message = messages
+            .into_iter()
+            .rev()
+            .find(|entry| entry.actor.kind == ActorKind::WorkerAgent && !entry.text.is_empty())
+            .map(|entry| entry.text);
+        Ok(WaitResult {
+            timed_out,
+            event,
+            session,
+            last_worker_message,
+        })
+    }
+
+    pub(super) async fn notify_watchers(
+        &self,
+        session: &SessionRecord,
+        kind: EventKind,
+        note: &str,
+    ) {
+        if session.notify_mentions.is_empty() {
+            return;
+        }
+        if !session.watch_events.is_empty() && !session.watch_events.contains(&kind) {
+            return;
+        }
+        let Ok(transport) = self.transport(&session.thread.platform) else {
+            return;
+        };
+        match transport
+            .post_in_thread(
+                &session.thread,
+                OutboundMessage {
+                    text: note.to_owned(),
+                    mentions: session.notify_mentions.clone(),
+                    author_label: None,
+                    attachments: vec![],
+                },
+            )
+            .await
+        {
+            Ok(id) => {
+                let _ = self.record_outbound(&session.thread, &id).await;
+            }
+            Err(err) => {
+                tracing::warn!(session_id = %session.id, error = %err, "Failed to post watcher notification");
+            }
+        }
     }
 
     pub async fn list_sessions(&self, include_closed: bool) -> SpindleResult<Vec<SessionRecord>> {

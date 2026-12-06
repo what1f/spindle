@@ -19,6 +19,7 @@ use uuid::Uuid;
 #[derive(Default)]
 struct MockImState {
     inbound_tx: Option<mpsc::UnboundedSender<InboundImEvent>>,
+    threads_created: usize,
     dedicated_groups_created: usize,
     p2p_entries: Vec<String>,
     thread_posts: Vec<(String, OutboundMessage)>,
@@ -129,6 +130,7 @@ impl ImTransport for MockImTransport {
             }
         };
         let root_message_id = guard.next_msg_id("root_msg");
+        guard.threads_created += 1;
         Ok(ThreadRef {
             platform: self.bot.platform.clone(),
             chat_id: chat_id.clone(),
@@ -322,6 +324,19 @@ while True:
         else:
             reply_text = f"Ack: {text}"
 
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc_1",
+                    "title": "Inspect workspace",
+                    "status": "completed"
+                }
+            }
+        })
         send({
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -1115,6 +1130,7 @@ for line in sys.stdin:
             model: None,
             prompt: Some("ping-plugin".into()),
             watch_events: Vec::new(),
+            notify_mentions: Vec::new(),
             initiated_by: None,
             metadata: Value::Null,
         })
@@ -1139,6 +1155,7 @@ for line in sys.stdin:
         .get_context(spindle_gateway::ContextQuery {
             session_id: session.id.clone(),
             after_entry_id: None,
+            kinds: Vec::new(),
             limit: None,
         })
         .await
@@ -1157,5 +1174,178 @@ for line in sys.stdin:
         })
         .await
         .expect("close session");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn wait_notify_context_filter_reload_and_error_detail_e2e() {
+    let tmp = std::env::temp_dir().join(format!("spindle-ux-e2e-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).expect("create temp dir");
+    let acp_script = write_fake_acp_agent(&tmp);
+
+    let store = Arc::new(SqliteStore::open(tmp.join("spindle.db")).expect("open sqlite"));
+    let (im, im_state) = MockImTransport::new();
+    let gateway = SpindleGateway::new(
+        store,
+        im,
+        vec![Arc::new(AcpRuntime::new())],
+        GatewayConfig::default(),
+    );
+
+    let reloaded_cfg = GatewayConfig {
+        agents: BTreeMap::from([(
+            "hot-agent".into(),
+            AgentPreset {
+                runtime: "acp".into(),
+                command: "python3".into(),
+                args: vec![acp_script.to_string_lossy().into_owned()],
+                env: BTreeMap::new(),
+                model: None,
+                hooks: false,
+            },
+        )]),
+        default_agent: Some("hot-agent".into()),
+        ..GatewayConfig::default()
+    };
+    gateway.set_config_reloader(Arc::new(move |force| {
+        if force {
+            Ok(Some(reloaded_cfg.clone()))
+        } else {
+            Ok(None)
+        }
+    }));
+    gateway.start().await.expect("start gateway");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test server");
+    let addr = listener.local_addr().expect("local addr");
+    let base_url = format!("http://{addr}");
+    let router = build_router(gateway.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let client = reqwest::Client::new();
+
+    // 1. Missing binary surfaces real error + code and creates zero orphan IM threads.
+    let err_resp = client
+        .post(format!("{base_url}/api/v1/sessions"))
+        .json(&json!({
+            "cwd": tmp.to_string_lossy(),
+            "target": {"kind": "group", "chat_id": "oc_ux"},
+            "runtime": "acp",
+            "command": "spindle-definitely-missing-binary-xyz"
+        }))
+        .send()
+        .await
+        .expect("http spawn missing binary");
+    assert_eq!(err_resp.status(), reqwest::StatusCode::BAD_GATEWAY);
+    let err_body: Value = err_resp.json().await.expect("error json");
+    assert_eq!(err_body["code"], "runtime_error");
+    assert!(
+        err_body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("spindle-definitely-missing-binary-xyz"),
+        "expected command name in error, got: {err_body}"
+    );
+    assert_eq!(
+        im_state.lock().await.threads_created,
+        0,
+        "runtime spawn failure must not leave orphan IM threads"
+    );
+
+    // 2. Hot reload adds `hot-agent` preset without restarting daemon.
+    let reloaded: Value = client
+        .post(format!("{base_url}/api/v1/reload"))
+        .send()
+        .await
+        .expect("reload request")
+        .json()
+        .await
+        .expect("reload json");
+    assert_eq!(reloaded["default_agent"], "hot-agent");
+    assert!(reloaded["agents"]["hot-agent"].is_object());
+
+    // 3. Spawn using reloaded preset with notify_mentions + watch_events, then wait via HTTP & MCP.
+    let spawned: Value = client
+        .post(format!("{base_url}/api/v1/sessions"))
+        .json(&json!({
+            "agent": "hot-agent",
+            "cwd": tmp.to_string_lossy(),
+            "target": {"kind": "group", "chat_id": "oc_ux"},
+            "prompt": "diagnose latency",
+            "watch_events": ["turn_completed"],
+            "notify_mentions": [{"id": "ou_host_dora", "name": "Dora"}]
+        }))
+        .send()
+        .await
+        .expect("spawn reloaded preset")
+        .json()
+        .await
+        .expect("spawn json");
+    let sid = spawned["id"].as_str().expect("session id").to_owned();
+
+    let wait_http: Value = client
+        .get(format!("{base_url}/api/v1/sessions/{sid}/wait"))
+        .query(&[("after_seq", "0"), ("timeout_secs", "10")])
+        .send()
+        .await
+        .expect("http wait")
+        .json()
+        .await
+        .expect("wait json");
+    assert_eq!(wait_http["timed_out"], false);
+    assert_eq!(wait_http["event"]["kind"], "turn_completed");
+    assert!(
+        wait_http["last_worker_message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("diagnose latency")
+    );
+
+    let wait_mcp = mcp_call(
+        &client,
+        &base_url,
+        "spindle_wait",
+        json!({"session_id": sid, "after_seq": 0, "timeout_secs": 5}),
+    )
+    .await;
+    assert_eq!(wait_mcp["event"]["kind"], "turn_completed");
+
+    // 4. Watcher mention was posted into the IM thread on TurnCompleted.
+    {
+        let guard = im_state.lock().await;
+        assert!(
+            guard.thread_posts.iter().any(|(_, msg)| {
+                msg.mentions.iter().any(|m| m.id == "ou_host_dora")
+            }),
+            "expected watcher @mention post on turn completion"
+        );
+    }
+
+    // 5. Context filtering omits tool_call noise when kinds=message.
+    let all_ctx: Vec<Value> = client
+        .get(format!("{base_url}/api/v1/sessions/{sid}/context"))
+        .send()
+        .await
+        .expect("all context")
+        .json()
+        .await
+        .expect("all context json");
+    assert!(all_ctx.iter().any(|e| e["kind"] == "tool_call"));
+
+    let msg_ctx: Vec<Value> = client
+        .get(format!("{base_url}/api/v1/sessions/{sid}/context"))
+        .query(&[("kinds", "message")])
+        .send()
+        .await
+        .expect("message context")
+        .json()
+        .await
+        .expect("message context json");
+    assert!(!msg_ctx.is_empty());
+    assert!(msg_ctx.iter().all(|e| e["kind"] == "message"));
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

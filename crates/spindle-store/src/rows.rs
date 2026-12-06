@@ -69,6 +69,7 @@ pub(super) fn session(row: &Row<'_>) -> Result<SessionRecord> {
         owned_runtime: row.get::<_, i64>("owned_runtime")? != 0,
         last_seen_entry_id: row.get("last_seen_entry_id")?,
         watch_events: json_column!(row, "watch_events_json"),
+        notify_mentions: json_column!(row, "notify_mentions_json"),
         metadata: json_column!(row, "metadata_json"),
         created_at: date(row, "created_at")?,
         updated_at: date(row, "updated_at")?,

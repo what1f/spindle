@@ -33,13 +33,16 @@ Windows PowerShell：
 用 `spindle <command> --help` 查看完整参数。
 
 ```sh
-# 查看服务健康与可用预设
+# 查看服务健康、自检、热重载预设与可用预设
 spindle status
+spindle doctor
+spindle reload
 spindle agents
 
 # 派发新 worker（简写：spindle <preset> "<任务>"）
 spindle claude "排查登录接口偶发超时" --cwd /path/to/repo --platform feishu --chat-id oc_xxx
-spindle jimu "审查最近的 PR 改动" --cwd /path/to/repo --platform slack --chat-id C01234567
+# 派发并在完成/需审批/失败时自动 @ 宿主 Bot 唤醒（飞书传 open_id:名称）
+spindle jimu "审查最近的 PR 改动" --cwd /path/to/repo --platform feishu --chat-id oc_xxx --notify ou_host:Dora
 # 给预设追加透传参数
 spindle claude "修复单测" --cwd /path/to/repo -- --model opus
 
@@ -54,14 +57,18 @@ spindle post <sid> "先停一下，需求改成方案 B" --mention-worker --inte
 # 发交互式选择题卡片并等待用户回复
 spindle ask <sid> "目标发布环境？" --option "Staging:预发验证" --option "Prod:生产发布" --free-text
 
-# 查看会话列表、线程上下文和事件流
+# 阻塞等待本轮完成/审批/提问/失败并直接拿到最终回复（替代 sleep 轮询）
+spindle wait <sid> --timeout-secs 300
+
+# 查看会话列表、线程上下文（--messages-only 过滤工具调用噪音）和事件流
 spindle sessions
-spindle context <sid> --limit 30
+spindle context <sid> --messages-only
 spindle events --session-id <sid> --after-seq 0
 
-# 取消当前轮次 / 关闭会话
+# 取消当前轮次 / 关闭会话 / 重启后台服务
 spindle cancel <sid>
 spindle close <sid> --summary "已完成修复并合并"
+spindle service restart
 ```
 
 核心路由参数（`spawn` / `<preset>` / `attach` 通用）：
@@ -70,17 +77,20 @@ spindle close <sid> --summary "已完成修复并合并"
 - `--chat-id <id>` 与 `--owner-open-id <id>` 二选一：群聊/频道传 `--chat-id`，私聊发起传 `--owner-open-id`（可附加 `--collaborator <id>` 拉协作者）。省略时落回配置文件里的默认目标。
 - `--cwd <dir>`：worker 工作目录；从 IM Bot 调用时务必显式传入目标仓库路径，不要依赖 Bot 自身当前目录。
 - `--title <text>`：线程标题，不传时按任务自动生成。
+- `--notify <id[:name]>`：在完成、需要审批、提问或失败时于线程中 `@` 指定成员/宿主 Bot（可多次传入），配合 `--watch` 可筛选触发事件。
 - `--sender-name <name>`：标注发起或发言的宿主 Bot 名称，便于线程中区分角色。
 
 ## 工作流
 
 1. **判断是否拉起线程**：简单查询或几句话能答完的问题直接回复用户；涉及改代码、跑测试、长耗时排查或需要人在线程里反复确认的任务，拉起一个 Spindle 会话。
-2. **透传当前会话上下文**：调用 `spindle <preset>` / `spindle spawn`（或 `spindle_spawn`）时，尽量带上当前对话所在的 `--platform`、目标（`--chat-id` 或 `--owner-open-id`）以及项目 `--cwd`。
+2. **透传当前会话上下文**：调用 `spindle <preset>` / `spindle spawn`（或 `spindle_spawn`）时，尽量带上当前对话所在的 `--platform`、目标（`--chat-id` 或 `--owner-open-id`）以及项目 `--cwd`；希望异步自动唤醒时加上 `--notify <host_open_id>:<name>`。
 3. **在主聊天给出清晰入口**：启动成功后，把线程标题/入口和 `session_id` 简明告知用户，不把 worker 的长篇过程重复刷到主聊天里。
 4. **按需协作与跟进**：
    - 只是补充背景信息、不想打断 worker 时，用 `spindle post <sid> "..."`（不加 `--mention-worker`）。
    - 需要 worker 立刻响应时，加 `--mention-worker`；需要打断正在跑的轮次再切换方向时，同时加 `--interrupt`。
-   - 需要向主聊天汇报进展时，先用 `spindle context <sid>` 读最新记录再提炼总结。
+   - 需要同步等本轮结果时，直接用 `spindle wait <sid>`（或 MCP `spindle_wait`），不要手写 `sleep` 循环。
+   - 需要向主聊天汇报进展时，优先用 `spindle context <sid> --messages-only` 过滤掉工具调用细节，再提炼总结。
+   - 修改 `config.toml` 新增或调整 `[agents.*]` 预设后会自动热加载，也可运行 `spindle reload` 立即校验生效；修改 IM 凭据后用 `spindle service restart`。
 5. **收口清理**：任务结束或用户取消时，调用 `spindle close <sid>` 关闭会话并附上简短 `--summary`。
 
 ## 扩展与 Hook 增强

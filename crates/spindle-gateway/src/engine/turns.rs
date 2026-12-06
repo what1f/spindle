@@ -243,6 +243,8 @@ impl SpindleGateway {
                     .await?;
                 self.emit(&active.session.id, EventKind::TurnCompleted, payload)
                     .await?;
+                self.notify_watchers(&active.session, EventKind::TurnCompleted, self.messages().done)
+                    .await;
                 self.start_queued(active).await;
                 display?;
             }
@@ -304,6 +306,8 @@ impl SpindleGateway {
             json!({"message":message}),
         )
         .await?;
+        self.notify_watchers(session, EventKind::SessionFailed, message)
+            .await;
         display
     }
 }

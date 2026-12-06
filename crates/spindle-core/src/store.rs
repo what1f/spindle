@@ -1,8 +1,8 @@
 use crate::error::SpindleResult;
 use crate::ids::{ApprovalId, EntryId, ImPlatform, SessionId};
 use crate::model::{
-    ApprovalDecision, ApprovalRecord, ContextEntry, EventKind, EventQuery, NewContextEntry,
-    SessionRecord, SessionState, SpindleEvent,
+    ApprovalDecision, ApprovalRecord, ContextEntry, ContextEntryKind, EventKind, EventQuery,
+    NewContextEntry, SessionRecord, SessionState, SpindleEvent,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -44,6 +44,7 @@ pub trait SpindleStore: Send + Sync {
         &self,
         session_id: &SessionId,
         after_entry_id: Option<EntryId>,
+        kinds: &[ContextEntryKind],
         limit: Option<usize>,
     ) -> SpindleResult<Vec<ContextEntry>>;
 

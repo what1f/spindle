@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     owned_runtime INTEGER NOT NULL DEFAULT 1,
     last_seen_entry_id INTEGER NOT NULL DEFAULT 0,
     watch_events_json TEXT NOT NULL,
+    notify_mentions_json TEXT NOT NULL,
     metadata_json TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL

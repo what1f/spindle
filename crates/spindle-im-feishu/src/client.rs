@@ -39,6 +39,22 @@ impl From<RequestError> for SpindleError {
     fn from(err: RequestError) -> Self {
         match err {
             RequestError::Api(e) => Self::Im(match e.code {
+                Some(code @ (230002 | 232011)) => format!(
+                    "Feishu error (code {code}): bot is not a member of the target chat; add the worker bot to the group first"
+                ),
+                Some(code @ (41050 | 99991672 | 99991676 | 99991679)) => format!(
+                    "Feishu permission denied (code {code}): missing required app scope in Feishu Open Platform"
+                ),
+                Some(232017) => {
+                    "Feishu error (code 232017): only group owner or admins can add members".into()
+                }
+                Some(232019) => {
+                    "Feishu error (code 232019): concurrent group member update conflict; retry"
+                        .into()
+                }
+                Some(code @ (10003 | 10014 | 99991663 | 99991668)) => {
+                    format!("Feishu authentication failed (code {code}): check app credentials")
+                }
                 Some(code) => format!("Feishu returned HTTP {} (code {code})", e.status),
                 None => format!("Feishu returned HTTP {}", e.status),
             }),
@@ -88,6 +104,10 @@ impl Client {
 
     pub(crate) fn copy(&self) -> &CopyOverrides {
         &self.config.copy
+    }
+
+    pub(crate) fn app_id(&self) -> &str {
+        &self.config.app_id
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {

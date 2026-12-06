@@ -117,6 +117,8 @@ pub struct SessionRecord {
     #[serde(default)]
     pub watch_events: Vec<EventKind>,
     #[serde(default)]
+    pub notify_mentions: Vec<Mention>,
+    #[serde(default)]
     pub metadata: Value,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

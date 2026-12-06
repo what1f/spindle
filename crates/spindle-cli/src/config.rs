@@ -30,6 +30,8 @@ impl ImBackendConfig {
 #[derive(Clone)]
 pub struct DaemonConfig {
     pub listen: String,
+    pub config_path: PathBuf,
+    pub env_path: PathBuf,
     pub db_path: PathBuf,
     pub pid_path: PathBuf,
     pub ims: Vec<ImBackendConfig>,
@@ -330,7 +332,7 @@ pub fn load_daemon_config(
     }
 
     // External stdio JSON-RPC IM plugins (`[im.plugins.<name>]`)
-    for (name, plugin) in file_cfg.im.plugins {
+    for (name, plugin) in &file_cfg.im.plugins {
         if plugin.enabled == Some(false) {
             continue;
         }
@@ -347,11 +349,11 @@ pub fn load_daemon_config(
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        env.extend(plugin.env);
+        env.extend(plugin.env.clone());
         ims.push(ImBackendConfig::Plugin(Box::new(ImPluginConfig {
             platform,
-            command: plugin.command,
-            args: plugin.args,
+            command: plugin.command.clone(),
+            args: plugin.args.clone(),
             env,
         })));
     }
@@ -363,12 +365,12 @@ pub fn load_daemon_config(
         );
     }
 
-    let default_platform = match file_cfg.im.default {
+    let default_platform = match &file_cfg.im.default {
         Some(platform) => {
-            if !ims.iter().any(|im| im.platform() == platform) {
+            if !ims.iter().any(|im| im.platform() == *platform) {
                 bail!("configured default IM platform '{platform}' is not enabled");
             }
-            platform
+            platform.clone()
         }
         None => ims[0].platform(),
     };
@@ -383,39 +385,7 @@ pub fn load_daemon_config(
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
 
-    let default_target = if let Some(chat_id) = file_cfg.im.default_chat_id {
-        Some(ThreadTarget::Group { chat_id })
-    } else {
-        file_cfg
-            .im
-            .default_owner_open_id
-            .or_else(|| resolve(&file_env, "SPINDLE_WORKER_OWNER_OPEN_ID"))
-            .map(|owner_open_id| ThreadTarget::DirectUser {
-                owner_open_id,
-                collaborator_open_ids: file_cfg.im.collaborator_open_ids.clone(),
-                p2p_chat_id: file_cfg.im.p2p_chat_id.clone(),
-            })
-    };
-
-    let mut gateway = GatewayConfig {
-        agents: file_cfg.agents,
-        default_agent: file_cfg.default_agent,
-        default_platform: Some(default_platform.clone()),
-        default_target,
-        copy: file_cfg.copy,
-        ..GatewayConfig::default()
-    };
-
-    if let Some(cmd) = resolve(&file_env, "SPINDLE_DEFAULT_AGENT_CMD") {
-        gateway.default_agent_command = cmd;
-    }
-    if let Some(args) = resolve(&file_env, "SPINDLE_DEFAULT_AGENT_ARGS") {
-        gateway.default_agent_args = args.split_whitespace().map(str::to_owned).collect();
-    }
-    if let Some(model) = resolve(&file_env, "SPINDLE_DEFAULT_MODEL") {
-        gateway.default_model = Some(model);
-    }
-    gateway.hook_base_url = Some(format!("http://{listen}"));
+    let gateway = build_gateway_config(&listen, &file_cfg, &file_env, default_platform.clone());
 
     let default_runtime = resolve(&file_env, "SPINDLE_DEFAULT_RUNTIME")
         .or(file_cfg.default_runtime)
@@ -446,6 +416,8 @@ pub fn load_daemon_config(
 
     Ok(DaemonConfig {
         listen,
+        config_path: cfg_path,
+        env_path,
         db_path,
         pid_path: default_pid_path(),
         ims,
@@ -457,4 +429,75 @@ pub fn load_daemon_config(
         rex_bin,
         rex_session,
     })
+}
+
+fn build_gateway_config(
+    listen: &str,
+    file_cfg: &FileConfig,
+    file_env: &HashMap<String, String>,
+    default_platform: ImPlatform,
+) -> GatewayConfig {
+    let default_target = if let Some(chat_id) = &file_cfg.im.default_chat_id {
+        Some(ThreadTarget::Group {
+            chat_id: chat_id.clone(),
+        })
+    } else {
+        file_cfg
+            .im
+            .default_owner_open_id
+            .clone()
+            .or_else(|| resolve(file_env, "SPINDLE_WORKER_OWNER_OPEN_ID"))
+            .map(|owner_open_id| ThreadTarget::DirectUser {
+                owner_open_id,
+                collaborator_open_ids: file_cfg.im.collaborator_open_ids.clone(),
+                p2p_chat_id: file_cfg.im.p2p_chat_id.clone(),
+            })
+    };
+
+    let mut copy = file_cfg.copy.clone();
+    if copy.locale.is_none() {
+        copy.locale = file_cfg.im.locale.clone();
+    }
+
+    let mut gateway = GatewayConfig {
+        agents: file_cfg.agents.clone(),
+        default_agent: file_cfg.default_agent.clone(),
+        default_platform: Some(default_platform),
+        default_target,
+        copy,
+        ..GatewayConfig::default()
+    };
+
+    if let Some(cmd) = resolve(file_env, "SPINDLE_DEFAULT_AGENT_CMD") {
+        gateway.default_agent_command = cmd;
+    }
+    if let Some(args) = resolve(file_env, "SPINDLE_DEFAULT_AGENT_ARGS") {
+        gateway.default_agent_args = args.split_whitespace().map(str::to_owned).collect();
+    }
+    if let Some(model) = resolve(file_env, "SPINDLE_DEFAULT_MODEL") {
+        gateway.default_model = Some(model);
+    }
+    gateway.hook_base_url = Some(format!("http://{listen}"));
+    gateway
+}
+
+pub fn reload_gateway_config(
+    listen: &str,
+    cfg_path: &Path,
+    env_path: &Path,
+    fallback_platform: &ImPlatform,
+) -> Result<GatewayConfig> {
+    let file_cfg = load_toml_config(cfg_path)?;
+    let file_env = load_env_file(env_path)?;
+    let default_platform = file_cfg
+        .im
+        .default
+        .clone()
+        .unwrap_or_else(|| fallback_platform.clone());
+    Ok(build_gateway_config(
+        listen,
+        &file_cfg,
+        &file_env,
+        default_platform,
+    ))
 }

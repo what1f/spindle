@@ -23,6 +23,7 @@ type ApiResult<T> = Result<T, ApiError>;
 pub fn build_router(gateway: Arc<SpindleGateway>) -> Router {
     Router::new()
         .route("/api/v1/health", get(health))
+        .route("/api/v1/reload", post(reload))
         .route("/mcp", post(mcp_endpoint))
         .route("/api/v1/agents", get(agents))
         .route("/api/v1/sessions", post(spawn).get(sessions))
@@ -33,6 +34,7 @@ pub fn build_router(gateway: Arc<SpindleGateway>) -> Router {
         .route("/api/v1/sessions/{id}/answer", post(answer_question))
         .route("/api/v1/sessions/{id}/approve", post(approve))
         .route("/api/v1/sessions/{id}/context", get(context))
+        .route("/api/v1/sessions/{id}/wait", get(wait_session))
         .route("/api/v1/sessions/{id}/close", post(close))
         .route("/api/v1/internal/hooks/{id}", post(ingest_hook))
         .route("/api/v1/internal/hooks/{id}/interact", post(interact))
@@ -46,6 +48,10 @@ async fn health(State(gateway): Gateway) -> Json<Value> {
 
 async fn agents(State(gateway): Gateway) -> Json<Value> {
     Json(gateway.list_agents())
+}
+
+async fn reload(State(gateway): Gateway) -> ApiResult<Json<Value>> {
+    Ok(Json(gateway.reload_config()?))
 }
 
 async fn cancel(State(gateway): Gateway, Path(id): Path<SessionId>) -> ApiResult<Json<()>> {
@@ -94,10 +100,24 @@ pub(crate) fn public_message(error: &SpindleError) -> &str {
     match error {
         SpindleError::InvalidInput(msg)
         | SpindleError::Conflict(msg)
-        | SpindleError::NotFound(msg) => msg,
-        SpindleError::Im(_) => "Message delivery failed",
-        SpindleError::Runtime(_) => "Worker unavailable",
+        | SpindleError::NotFound(msg)
+        | SpindleError::Im(msg)
+        | SpindleError::Runtime(msg)
+        | SpindleError::Protocol(msg) => msg,
         _ => "The request could not be completed",
+    }
+}
+
+pub(crate) fn error_code(error: &SpindleError) -> &'static str {
+    match error {
+        SpindleError::InvalidInput(_) => "invalid_input",
+        SpindleError::NotFound(_) => "not_found",
+        SpindleError::Conflict(_) => "conflict",
+        SpindleError::Im(_) => "im_error",
+        SpindleError::Runtime(_) => "runtime_error",
+        SpindleError::Protocol(_) => "protocol_error",
+        SpindleError::Store(_) => "store_error",
+        SpindleError::Internal(_) => "internal_error",
     }
 }
 
@@ -115,10 +135,19 @@ impl IntoResponse for ApiError {
             SpindleError::InvalidInput(_) => StatusCode::BAD_REQUEST,
             SpindleError::NotFound(_) => StatusCode::NOT_FOUND,
             SpindleError::Conflict(_) => StatusCode::CONFLICT,
-            SpindleError::Im(_) | SpindleError::Runtime(_) => StatusCode::BAD_GATEWAY,
+            SpindleError::Im(_) | SpindleError::Runtime(_) | SpindleError::Protocol(_) => {
+                StatusCode::BAD_GATEWAY
+            }
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        (status, Json(json!({"error":public_message(&self.0)}))).into_response()
+        (
+            status,
+            Json(json!({
+                "error": public_message(&self.0),
+                "code": error_code(&self.0),
+            })),
+        )
+            .into_response()
     }
 }
 
@@ -219,6 +248,7 @@ async fn approve(
 #[derive(Deserialize)]
 struct Page {
     after_entry_id: Option<EntryId>,
+    kinds: Option<String>,
     limit: Option<usize>,
 }
 
@@ -227,15 +257,57 @@ async fn context(
     Path(session_id): Path<SessionId>,
     Query(q): Query<Page>,
 ) -> ApiResult<Json<Vec<ContextEntry>>> {
+    let kinds = parse_csv_enum(q.kinds.as_deref(), "Unknown context entry kind")?;
     Ok(Json(
         gateway
             .get_context(ContextQuery {
                 session_id,
                 after_entry_id: q.after_entry_id,
+                kinds,
                 limit: q.limit,
             })
             .await?,
     ))
+}
+
+#[derive(Deserialize)]
+struct WaitParams {
+    after_seq: Option<EventSeq>,
+    kinds: Option<String>,
+    timeout_secs: Option<u64>,
+}
+
+async fn wait_session(
+    State(gateway): Gateway,
+    Path(session_id): Path<SessionId>,
+    Query(q): Query<WaitParams>,
+) -> ApiResult<Json<WaitResult>> {
+    let kinds = parse_csv_enum(q.kinds.as_deref(), "Unknown event kind")?;
+    Ok(Json(
+        gateway
+            .wait_for_event(WaitRequest {
+                session_id,
+                after_seq: q.after_seq.unwrap_or(0),
+                kinds,
+                timeout_secs: q.timeout_secs,
+            })
+            .await?,
+    ))
+}
+
+fn parse_csv_enum<T: DeserializeOwned>(
+    raw: Option<&str>,
+    err_message: &str,
+) -> SpindleResult<Vec<T>> {
+    raw.unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|item| {
+            serde_json::from_value(json!(item))
+                .map_err(|_| SpindleError::InvalidInput(format!("{err_message}: '{item}'")))
+        })
+        .collect()
 }
 
 async fn close(

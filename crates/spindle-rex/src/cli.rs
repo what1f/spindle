@@ -16,11 +16,13 @@ fn command(bin: &str) -> Command {
 
 // Arguments and CLI diagnostics can contain prompt text and environment values.
 async fn output(bin: &str, args: &[&str], action: &str) -> SpindleResult<Vec<u8>> {
-    let result = command(bin)
-        .args(args)
-        .output()
-        .await
-        .map_err(|_| SpindleError::Runtime(copy().start.into()))?;
+    let result = command(bin).args(args).output().await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            SpindleError::Runtime(format!("Command '{bin}' not found in PATH ({e})"))
+        } else {
+            SpindleError::Runtime(format!("{}: {e}", copy().start))
+        }
+    })?;
     if result.status.success() {
         Ok(result.stdout)
     } else {
