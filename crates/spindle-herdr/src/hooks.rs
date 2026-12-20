@@ -32,6 +32,7 @@ impl HookDir {
             return Err(SpindleError::InvalidInput(messages().hook_setup.into()));
         }
         let path = std::env::temp_dir().join(format!("spindle-hc-hooks-{id}"));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -49,9 +50,7 @@ impl HookDir {
     }
 
     fn configure(&self, spec: &mut SpawnAgentSpec, endpoint: &str) -> io::Result<()> {
-        let command = Path::new(&spec.command)
-            .file_name()
-            .and_then(|name| name.to_str());
+        let command = command_name(&spec.command);
         let option_end = spec
             .args
             .iter()
@@ -63,12 +62,9 @@ impl HookDir {
                 arg == flag || arg.strip_prefix(flag).is_some_and(|s| s.starts_with('='))
             })
         };
-        let (flag, path) = match command {
+        let (flag, path) = match command.as_deref() {
             Some("claude") if !has("--settings") => {
-                let script = self.0.join("hook.sh");
-                fs::write(&script, include_str!("hooks/claude.sh"))?;
-                let quoted = script.to_string_lossy().replace('\'', "'\\''");
-                let handler = json!({"type": "command", "command": format!("sh '{quoted}'")});
+                let handler = json!({"type": "command", "command": claude_hook_command()});
                 let group = json!([{"hooks": [handler]}]);
                 let hooks = json!({
                     "SessionStart": group,
@@ -102,6 +98,45 @@ impl HookDir {
         );
         Ok(())
     }
+}
+
+fn command_name(command: &str) -> Option<String> {
+    let name = Path::new(command).file_name()?.to_str()?;
+    #[cfg(windows)]
+    {
+        let lower = name.to_ascii_lowercase();
+        let stripped = lower
+            .strip_suffix(".exe")
+            .or_else(|| lower.strip_suffix(".cmd"))
+            .or_else(|| lower.strip_suffix(".bat"))
+            .unwrap_or(&lower);
+        Some(stripped.to_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        Some(name.to_owned())
+    }
+}
+
+fn claude_hook_command() -> String {
+    let exe = std::env::current_exe()
+        .ok()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.to_ascii_lowercase().starts_with("spindle"))
+        })
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "spindle".to_owned());
+    #[cfg(windows)]
+    let escaped = exe.replace('"', "\\\"");
+    #[cfg(not(windows))]
+    let escaped = exe
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "\\$")
+        .replace('`', "\\`");
+    format!("\"{escaped}\" _hook")
 }
 
 fn setup_error() -> SpindleError {

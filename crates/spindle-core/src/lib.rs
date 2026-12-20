@@ -2,6 +2,7 @@ pub mod error;
 pub mod ids;
 pub mod im;
 pub mod model;
+pub mod node;
 pub mod runtime;
 pub mod store;
 pub mod terminal;
@@ -20,6 +21,7 @@ pub use model::{
     EventQuery, Mention, NewContextEntry, QuestionAnswer, QuestionOption, SessionRecord,
     SessionState, SpindleEvent, ThreadRef, ThreadTarget,
 };
+pub use node::{LOCAL_NODE_ID, NodeInfo, NodeRegistry, NodeStatus, default_local_node_id};
 pub use runtime::{
     AgentEvent, AgentRuntime, AgentSessionHandle, RuntimeHookEvent, RuntimeInteractRequest,
     RuntimeInteractResponse, SpawnAgentSpec,

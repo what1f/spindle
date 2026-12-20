@@ -16,7 +16,8 @@ impl SpindleGateway {
                 continue;
             }
             self.store.cancel_pending_approvals(&session.id).await?;
-            if session.runtime_kind != "acp"
+            if self.is_local_node(&session.node_id)
+                && session.runtime_kind != "acp"
                 && let Some(reference) = &session.runtime_ref
                 && let Some(runtime) = self.runtimes.get(&session.runtime_kind)
             {

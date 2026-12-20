@@ -64,14 +64,15 @@ impl SpindleStore for SqliteStore {
             let thread = session.thread;
             db.execute(
                 "INSERT INTO sessions
-                (id, title, runtime_kind, agent_command, cwd, state, platform, chat_id,
+                (id, title, node_id, runtime_kind, agent_command, cwd, state, platform, chat_id,
                  root_message_id, thread_id, thread_url, p2p_entry_message_id, worker_bot_id,
                  worker_bot_name, runtime_ref, owned_runtime, last_seen_entry_id,
                  watch_events_json, notify_mentions_json, metadata_json, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     session.id.0,
                     session.title,
+                    session.node_id,
                     session.runtime_kind,
                     session.agent_command,
                     session.cwd,
@@ -232,9 +233,8 @@ impl SpindleStore for SqliteStore {
         let id = session_id.0.clone();
         let kinds = kinds.to_vec();
         self.run(move |db| {
-            let mut sql = String::from(
-                "SELECT * FROM context_entries WHERE session_id = ?1 AND id > ?2",
-            );
+            let mut sql =
+                String::from("SELECT * FROM context_entries WHERE session_id = ?1 AND id > ?2");
             if !kinds.is_empty() {
                 sql.push_str(" AND kind IN (SELECT value FROM json_each(?3))");
             }

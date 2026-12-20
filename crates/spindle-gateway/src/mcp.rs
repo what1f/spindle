@@ -108,7 +108,8 @@ fn output<T: Serialize>(result: T) -> Result<Value, CallError> {
 
 async fn call(gateway: &Arc<SpindleGateway>, name: &str, input: Value) -> Result<Value, CallError> {
     match name {
-        "spindle_agents" => Ok(gateway.list_agents()),
+        "spindle_nodes" => output(gateway.list_nodes().await),
+        "spindle_agents" => Ok(gateway.list_agents_with_nodes().await),
         "spindle_cancel" => {
             #[derive(Deserialize)]
             struct CancelRequest {
@@ -124,8 +125,9 @@ async fn call(gateway: &Arc<SpindleGateway>, name: &str, input: Value) -> Result
         "spindle_spawn" => output(gateway.spawn_session(args(input)?).await?),
         "spindle_post" => {
             let post: PostInput = args(input)?;
+            let cfg = gateway.config();
             let req = post
-                .into_request(gateway.config().copy.locale.as_deref())
+                .into_request(cfg.copy.locale.as_deref(), cfg.attachment_dir.as_deref())
                 .await?;
             output(gateway.post_message(req).await?)
         }
@@ -170,8 +172,14 @@ fn tool_schemas() -> Value {
     let question_option = json!({"type":"object","properties":{"id":string,"label":string,"description":string},"required":["id","label"]});
     json!([
         tool(
+            "spindle_nodes",
+            "List online execution nodes (local and connected remote nodes) and their agents.",
+            json!({}),
+            &[]
+        ),
+        tool(
             "spindle_agents",
-            "List configured agent presets.",
+            "List configured agent presets across local and connected nodes.",
             json!({}),
             &[]
         ),
@@ -192,7 +200,7 @@ fn tool_schemas() -> Value {
         tool(
             "spindle_spawn",
             "Start or attach a worker session (acp, herdr, or rex) in a new thread.",
-            json!({"agent":string,"title":string,"target":target,"platform":{"enum":["feishu","slack","discord","mock"]},
+            json!({"node":string,"agent":string,"title":string,"target":target,"platform":{"enum":["feishu","slack","discord","mock"]},
             "cwd":string,"runtime":{"type":"string","enum":["acp","herdr","rex"]},
             "attach_ref":string,"enable_hooks":boolean,
             "command":string,"args":strings,"extra_args":strings,"model":string,"env":{"type":"object","additionalProperties":string},

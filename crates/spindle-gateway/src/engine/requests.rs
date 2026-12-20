@@ -20,6 +20,14 @@ pub struct GatewayConfig {
     /// Optional local HTTP base URL (e.g. `http://127.0.0.1:7841`) used to build
     /// per-session hook callback URLs when `enable_hooks` is requested.
     pub hook_base_url: Option<String>,
+    /// Optional Bearer token injected as `SPINDLE_HOOK_TOKEN` for local hook callbacks.
+    pub hook_token: Option<String>,
+    /// Optional local directory where inline uploaded attachments are persisted.
+    pub attachment_dir: Option<std::path::PathBuf>,
+    /// Logical ID of the local execution node (defaults to `"local"`).
+    pub local_node_id: String,
+    /// Whether this server instance also executes agents locally (`false` for `--hub-only`).
+    pub local_node_enabled: bool,
 }
 
 impl Default for GatewayConfig {
@@ -34,6 +42,10 @@ impl Default for GatewayConfig {
             default_agent_args: vec!["acp".into()],
             default_model: None,
             hook_base_url: None,
+            hook_token: None,
+            attachment_dir: None,
+            local_node_id: spindle_core::LOCAL_NODE_ID.into(),
+            local_node_enabled: true,
         }
     }
 }
@@ -42,6 +54,9 @@ impl Default for GatewayConfig {
 pub struct SpawnRequest {
     #[serde(default)]
     pub platform: Option<ImPlatform>,
+    /// Optional target execution node (`local` or remote node ID).
+    #[serde(default)]
+    pub node: Option<String>,
     pub agent: Option<String>,
     pub title: Option<String>,
     pub target: Option<ThreadTarget>,
@@ -107,6 +122,12 @@ pub(crate) struct PostInput {
 #[serde(untagged)]
 enum AttachmentInput {
     Path(std::path::PathBuf),
+    Inline {
+        filename: String,
+        content_base64: String,
+        #[serde(default)]
+        mime_type: Option<String>,
+    },
     File(Attachment),
 }
 
@@ -114,6 +135,7 @@ impl PostInput {
     pub(crate) async fn into_request(
         self,
         locale: Option<&str>,
+        attachment_dir: Option<&std::path::Path>,
     ) -> spindle_core::SpindleResult<PostRequest> {
         let mut request = self.request;
         let invalid = || {
@@ -124,6 +146,53 @@ impl PostInput {
         for input in self.attachments {
             let attachment = match input {
                 AttachmentInput::File(file) => file,
+                AttachmentInput::Inline {
+                    filename,
+                    content_base64,
+                    mime_type,
+                } => {
+                    use base64::Engine as _;
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(content_base64.trim())
+                        .map_err(|_| invalid())?;
+                    let safe_name: String = std::path::Path::new(&filename)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("attachment")
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    let safe_name = if safe_name.is_empty() || safe_name == "." || safe_name == ".."
+                    {
+                        "attachment".to_owned()
+                    } else {
+                        safe_name
+                    };
+                    let dir = attachment_dir
+                        .map(std::path::Path::to_path_buf)
+                        .unwrap_or_else(|| std::env::temp_dir().join("spindle-attachments"))
+                        .join("uploads");
+                    tokio::fs::create_dir_all(&dir)
+                        .await
+                        .map_err(|_| invalid())?;
+                    let path = dir.join(format!("{}_{}", uuid::Uuid::new_v4().simple(), safe_name));
+                    tokio::fs::write(&path, &bytes)
+                        .await
+                        .map_err(|_| invalid())?;
+                    Attachment {
+                        filename: safe_name,
+                        local_path: path.into_os_string().into_string().map_err(|_| invalid())?,
+                        mime_type,
+                        size_bytes: Some(bytes.len() as u64),
+                        im_file_key: None,
+                    }
+                }
                 AttachmentInput::Path(path) => {
                     let filename = path
                         .file_name()

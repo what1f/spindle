@@ -51,6 +51,7 @@ pub(super) fn session(row: &Row<'_>) -> Result<SessionRecord> {
     Ok(SessionRecord {
         id: row.get::<_, String>("id")?.into(),
         title: row.get("title")?,
+        node_id: row.get("node_id")?,
         runtime_kind: row.get("runtime_kind")?,
         agent_command: row.get("agent_command")?,
         cwd: row.get("cwd")?,

@@ -6,6 +6,7 @@ BEGIN;
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY NOT NULL,
     title TEXT NOT NULL,
+    node_id TEXT NOT NULL DEFAULT 'local',
     runtime_kind TEXT NOT NULL,
     agent_command TEXT NOT NULL,
     cwd TEXT NOT NULL,

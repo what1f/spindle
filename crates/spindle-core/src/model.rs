@@ -98,6 +98,9 @@ fn default_true() -> bool {
 pub struct SessionRecord {
     pub id: SessionId,
     pub title: String,
+    /// Target execution node (`local` or remote node ID).
+    #[serde(default = "crate::node::default_local_node_id")]
+    pub node_id: String,
     pub runtime_kind: String,
     pub agent_command: String,
     pub cwd: String,

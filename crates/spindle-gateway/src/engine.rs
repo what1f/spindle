@@ -75,6 +75,8 @@ pub struct SpindleGateway {
     ims: HashMap<ImPlatform, Arc<dyn ImTransport>>,
     config: StdRwLock<GatewayConfig>,
     config_reloader: StdRwLock<Option<ConfigReloader>>,
+    node_registry: StdRwLock<Option<Arc<dyn NodeRegistry>>>,
+    started_at: chrono::DateTime<Utc>,
     events_tx: broadcast::Sender<SpindleEvent>,
 }
 
@@ -101,9 +103,9 @@ impl SpindleGateway {
         let messages = crate::copy::text(config.copy.locale.as_deref());
         let default_runtime = runtimes
             .first()
-            .ok_or_else(|| SpindleError::InvalidInput(messages.missing_runtime.into()))?
-            .kind()
-            .to_owned();
+            .map(|r| r.kind().to_owned())
+            .or_else(|| (!config.local_node_enabled).then(|| "acp".to_owned()))
+            .ok_or_else(|| SpindleError::InvalidInput(messages.missing_runtime.into()))?;
         let mut registered = HashMap::new();
         for runtime in runtimes {
             if registered
@@ -182,6 +184,8 @@ impl SpindleGateway {
             platforms,
             config: StdRwLock::new(config),
             config_reloader: StdRwLock::new(None),
+            node_registry: StdRwLock::new(None),
+            started_at: Utc::now(),
             events_tx,
             active: RwLock::default(),
             recovery: Mutex::new(()),
@@ -225,6 +229,138 @@ impl SpindleGateway {
             .config_reloader
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(reloader);
+    }
+
+    pub fn set_node_registry(&self, registry: Arc<dyn NodeRegistry>) {
+        *self
+            .node_registry
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(registry);
+    }
+
+    fn node_registry(&self) -> Option<Arc<dyn NodeRegistry>> {
+        self.node_registry
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn is_local_node(&self, node_id: &str) -> bool {
+        let cfg = self.config();
+        node_id == LOCAL_NODE_ID || node_id == cfg.local_node_id
+    }
+
+    pub(crate) async fn stage_attachment_if_remote(
+        &self,
+        session: &SessionRecord,
+        attachment: &Attachment,
+    ) -> Attachment {
+        if self.is_local_node(&session.node_id) {
+            return attachment.clone();
+        }
+        let Some(registry) = self.node_registry() else {
+            return attachment.clone();
+        };
+        match registry
+            .stage_attachment(&session.node_id, &session.id, attachment)
+            .await
+        {
+            Ok(staged) => staged,
+            Err(err) => {
+                tracing::warn!(
+                    session = %session.id,
+                    node = %session.node_id,
+                    file = %attachment.filename,
+                    error = %err,
+                    "failed to stage attachment on remote node"
+                );
+                attachment.clone()
+            }
+        }
+    }
+
+    pub async fn list_nodes(&self) -> Vec<NodeInfo> {
+        self.refresh_config_if_changed();
+        let cfg = self.config();
+        let mut nodes = Vec::new();
+        if cfg.local_node_enabled {
+            nodes.push(NodeInfo {
+                id: cfg.local_node_id.clone(),
+                os: std::env::consts::OS.to_owned(),
+                arch: std::env::consts::ARCH.to_owned(),
+                is_local: true,
+                status: NodeStatus::Online,
+                default_agent: cfg.default_agent.clone(),
+                default_runtime: self.default_runtime.clone(),
+                runtimes: self.runtime_kinds(),
+                agents: cfg.agents.clone(),
+                connected_at: self.started_at,
+            });
+        }
+        if let Some(registry) = self.node_registry() {
+            nodes.extend(registry.list_nodes().await);
+        }
+        nodes
+    }
+
+    pub async fn list_agents_with_nodes(&self) -> Value {
+        self.refresh_config_if_changed();
+        let config = self.config();
+        let agents: serde_json::Map<_, _> = config
+            .agents
+            .iter()
+            .map(|(name, p)| {
+                (
+                    name.clone(),
+                    json!({
+                        "runtime": p.runtime,
+                        "command": p.command,
+                        "args": p.args,
+                        "model": p.model,
+                        "hooks": p.hooks,
+                        "node": config.local_node_id,
+                    }),
+                )
+            })
+            .collect();
+        let nodes_info = self.list_nodes().await;
+        let nodes: Vec<Value> = nodes_info
+            .into_iter()
+            .map(|node| {
+                let node_agents: serde_json::Map<_, _> = node
+                    .agents
+                    .iter()
+                    .map(|(name, p)| {
+                        (
+                            name.clone(),
+                            json!({
+                                "runtime": p.runtime,
+                                "command": p.command,
+                                "args": p.args,
+                                "model": p.model,
+                                "hooks": p.hooks,
+                            }),
+                        )
+                    })
+                    .collect();
+                json!({
+                    "id": node.id,
+                    "os": node.os,
+                    "arch": node.arch,
+                    "is_local": node.is_local,
+                    "status": node.status,
+                    "default_agent": node.default_agent,
+                    "runtimes": node.runtimes,
+                    "agents": node_agents,
+                })
+            })
+            .collect();
+        json!({
+            "local_node": config.local_node_enabled.then_some(config.local_node_id),
+            "default_agent": config.default_agent,
+            "agents": agents,
+            "nodes": nodes,
+        })
     }
 
     pub fn reload_config(&self) -> SpindleResult<Value> {
@@ -497,22 +633,122 @@ impl SpindleGateway {
     ) -> SpindleResult<SessionRecord> {
         self.refresh_config_if_changed();
         let config = self.config();
-        let preset =
-            if let Some(name) = &req.agent {
-                Some(config.agents.get_key_value(name).ok_or_else(|| {
-                    SpindleError::NotFound(format!(
-                        "{}: '{name}' (run `spindle agents` to list presets)",
-                        self.messages().agent_not_found
-                    ))
-                })?)
-            } else if req.runtime.is_none() && req.command.is_none() && req.attach_ref.is_none() {
-                config
-                    .default_agent
+        let registry = self.node_registry();
+
+        // Resolve target node: explicit `--node` first, then local node if enabled,
+        // otherwise auto-match unique remote node advertising the requested preset.
+        let requested_node = req
+            .node
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let remote_node: Option<NodeInfo> = match requested_node {
+            Some(ref node_id) => {
+                if config.local_node_enabled
+                    && (node_id == LOCAL_NODE_ID || node_id == &config.local_node_id)
+                {
+                    None
+                } else {
+                    let Some(reg) = registry.as_ref() else {
+                        return Err(SpindleError::NotFound(format!(
+                            "Node '{node_id}' is not connected"
+                        )));
+                    };
+                    Some(reg.get_node(node_id).await.ok_or_else(|| {
+                        SpindleError::NotFound(format!("Node '{node_id}' is not connected"))
+                    })?)
+                }
+            }
+            None => {
+                let local_has_requested_agent = req
+                    .agent
                     .as_ref()
-                    .and_then(|name| config.agents.get_key_value(name))
-            } else {
-                None
+                    .is_none_or(|name| config.agents.contains_key(name));
+                if config.local_node_enabled && local_has_requested_agent {
+                    None
+                } else if let Some(reg) = registry.as_ref() {
+                    let online = reg.list_nodes().await;
+                    if let Some(agent_name) = &req.agent {
+                        let matches: Vec<NodeInfo> = online
+                            .into_iter()
+                            .filter(|n| n.agents.contains_key(agent_name))
+                            .collect();
+                        match matches.len() {
+                            1 => Some(matches.into_iter().next().unwrap()),
+                            0 => {
+                                return Err(SpindleError::NotFound(format!(
+                                    "{}: '{agent_name}' (run `spindle agents` to list presets)",
+                                    self.messages().agent_not_found
+                                )));
+                            }
+                            _ => {
+                                let names: Vec<&str> =
+                                    matches.iter().map(|n| n.id.as_str()).collect();
+                                return Err(SpindleError::InvalidInput(format!(
+                                    "Agent '{agent_name}' is available on multiple nodes ({}); specify `--node`",
+                                    names.join(", ")
+                                )));
+                            }
+                        }
+                    } else if !config.local_node_enabled {
+                        match online.len() {
+                            1 => Some(online.into_iter().next().unwrap()),
+                            0 => {
+                                return Err(SpindleError::InvalidInput(
+                                    "No execution nodes connected to this hub".into(),
+                                ));
+                            }
+                            _ => {
+                                let names: Vec<&str> =
+                                    online.iter().map(|n| n.id.as_str()).collect();
+                                return Err(SpindleError::InvalidInput(format!(
+                                    "Multiple nodes connected ({}); specify `--node`",
+                                    names.join(", ")
+                                )));
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else if !config.local_node_enabled {
+                    return Err(SpindleError::InvalidInput(
+                        "No execution nodes connected to this hub".into(),
+                    ));
+                } else {
+                    None
+                }
+            }
+        };
+
+        let (target_node_id, node_agents, node_default_agent, node_default_runtime) =
+            match &remote_node {
+                Some(node) => (
+                    node.id.clone(),
+                    &node.agents,
+                    node.default_agent.as_deref(),
+                    node.default_runtime.as_str(),
+                ),
+                None => (
+                    config.local_node_id.clone(),
+                    &config.agents,
+                    config.default_agent.as_deref(),
+                    self.default_runtime.as_str(),
+                ),
             };
+
+        let preset = if let Some(name) = &req.agent {
+            Some(node_agents.get_key_value(name).ok_or_else(|| {
+                SpindleError::NotFound(format!(
+                    "{}: '{name}' on node '{target_node_id}' (run `spindle agents` to list presets)",
+                    self.messages().agent_not_found
+                ))
+            })?)
+        } else if req.runtime.is_none() && req.command.is_none() && req.attach_ref.is_none() {
+            node_default_agent.and_then(|name| node_agents.get_key_value(name))
+        } else {
+            None
+        };
         let preset_name = preset.map(|(name, _)| name.as_str());
         let preset = preset.map(|(_, preset)| preset);
         let attached_runtime = req.attach_ref.as_deref().map(|reference| {
@@ -529,10 +765,18 @@ impl SpindleGateway {
             .filter(|s| !s.is_empty())
             .or(attached_runtime)
             .or_else(|| preset.map(|p| p.runtime.as_str()))
-            .unwrap_or(&self.default_runtime);
-        let runtime = self.runtimes.get(runtime_name).cloned().ok_or_else(|| {
-            SpindleError::InvalidInput(format!("Unknown runtime '{runtime_name}'"))
-        })?;
+            .unwrap_or(node_default_runtime);
+        let runtime: Arc<dyn AgentRuntime> = match &remote_node {
+            Some(node) => {
+                let reg = registry
+                    .as_ref()
+                    .ok_or_else(|| SpindleError::Internal("node registry unavailable".into()))?;
+                reg.runtime_for(&node.id, runtime_name).await?
+            }
+            None => self.runtimes.get(runtime_name).cloned().ok_or_else(|| {
+                SpindleError::InvalidInput(format!("Unknown runtime '{runtime_name}'"))
+            })?,
+        };
         let target = req
             .target
             .as_ref()
@@ -565,6 +809,15 @@ impl SpindleGateway {
             .unwrap_or_else(|| preset.is_some_and(|p| p.hooks));
         let mut env = preset.map(|p| p.env.clone()).unwrap_or_default();
         env.extend(req.env);
+        if enable_hooks
+            && remote_node.is_none()
+            && let Some(token) = config
+                .hook_token
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+        {
+            env.insert("SPINDLE_HOOK_TOKEN".into(), token.to_owned());
+        }
         req.prompt = req.prompt.filter(|p| !p.trim().is_empty());
         let title = req
             .title
@@ -647,7 +900,8 @@ impl SpindleGateway {
         let session = SessionRecord {
             id: id.clone(),
             title,
-            runtime_kind: runtime.kind().into(),
+            node_id: target_node_id,
+            runtime_kind: runtime_name.to_owned(),
             runtime_ref: handle.runtime_ref(),
             owned_runtime: req.attach_ref.is_none(),
             last_seen_entry_id: 0,
@@ -909,7 +1163,9 @@ impl SpindleGateway {
             .into_iter()
             .next()
         {
-            return self.build_wait_result(false, Some(event), &req.session_id).await;
+            return self
+                .build_wait_result(false, Some(event), &req.session_id)
+                .await;
         }
         if initial.state == SessionState::Closed {
             return self.build_wait_result(false, None, &req.session_id).await;

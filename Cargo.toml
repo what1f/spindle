@@ -9,6 +9,7 @@ members = [
     "crates/spindle-im-slack",
     "crates/spindle-im-discord",
     "crates/spindle-plugin",
+    "crates/spindle-cluster",
     "crates/spindle-gateway",
     "crates/spindle-cli",
 ]
@@ -29,17 +30,19 @@ spindle-im-feishu = { path = "crates/spindle-im-feishu" }
 spindle-im-slack = { path = "crates/spindle-im-slack" }
 spindle-im-discord = { path = "crates/spindle-im-discord" }
 spindle-plugin = { path = "crates/spindle-plugin" }
+spindle-cluster = { path = "crates/spindle-cluster" }
 spindle-gateway = { path = "crates/spindle-gateway" }
 
 agent-client-protocol-schema = { version = "1.21.0", default-features = false, features = ["unstable"] }
 anyhow = "1.0"
 async-trait = "0.1"
-axum = { version = "0.8", features = ["json", "tokio", "macros"] }
+axum = { version = "0.8", features = ["json", "tokio", "macros", "ws"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 futures = "0.3"
 prost = "0.14"
+qrcode = { version = "0.14", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }

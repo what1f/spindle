@@ -15,6 +15,7 @@ $Tool = 'spindle'
 $Dir = if ($env:SPINDLE_INSTALL_DIR) { $env:SPINDLE_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'spindle\bin' }
 $Arch = switch ($env:PROCESSOR_ARCHITECTURE) {
     'AMD64' { 'amd64' }
+    'ARM64' { 'arm64' }
     default { throw "unsupported architecture $env:PROCESSOR_ARCHITECTURE" }
 }
 $Asset = "$Tool-windows-$Arch.exe"

@@ -2,7 +2,14 @@
 mod cardkit;
 mod client;
 mod inbound;
+pub mod setup;
 mod ws;
+
+pub use setup::{
+    CapabilityStatus, FeishuDomain, FeishuRegistrar, FeishuRegistration,
+    FeishuRegistrationCredential, FeishuRegistrationPoll, REQUIRED_EVENTS, REQUIRED_TENANT_SCOPES,
+    capability_gaps,
+};
 
 use std::{path::PathBuf, sync::Arc};
 

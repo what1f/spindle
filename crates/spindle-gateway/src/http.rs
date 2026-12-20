@@ -2,8 +2,9 @@ use crate::engine::*;
 use crate::mcp::{self, SessionsQuery};
 use axum::{
     Json, Router,
-    extract::{Path, Query, State, rejection::JsonRejection},
+    extract::{Path, Query, Request, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, Uri, header},
+    middleware::{self, Next},
     response::{
         IntoResponse, Response, Sse,
         sse::{Event, KeepAlive},
@@ -21,10 +22,19 @@ type Gateway = State<Arc<SpindleGateway>>;
 type ApiResult<T> = Result<T, ApiError>;
 
 pub fn build_router(gateway: Arc<SpindleGateway>) -> Router {
-    Router::new()
+    build_router_with_options(gateway, None, None)
+}
+
+pub fn build_router_with_options(
+    gateway: Arc<SpindleGateway>,
+    auth_token: Option<String>,
+    extra_routes: Option<Router>,
+) -> Router {
+    let mut router = Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/reload", post(reload))
         .route("/mcp", post(mcp_endpoint))
+        .route("/api/v1/nodes", get(nodes))
         .route("/api/v1/agents", get(agents))
         .route("/api/v1/sessions", post(spawn).get(sessions))
         .route("/api/v1/sessions/{id}", get(session))
@@ -39,15 +49,72 @@ pub fn build_router(gateway: Arc<SpindleGateway>) -> Router {
         .route("/api/v1/internal/hooks/{id}", post(ingest_hook))
         .route("/api/v1/internal/hooks/{id}/interact", post(interact))
         .route("/api/v1/events", get(events))
-        .with_state(gateway)
+        .with_state(gateway);
+    if let Some(extra) = extra_routes {
+        router = router.merge(extra);
+    }
+    if let Some(token) = auth_token.filter(|t| !t.trim().is_empty()) {
+        let expected = Arc::new(token);
+        router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
+            let expected = expected.clone();
+            async move { enforce_bearer_auth(req, next, &expected).await }
+        }));
+    }
+    router
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn enforce_bearer_auth(req: Request, next: Next, expected: &str) -> Response {
+    if req.uri().path() == "/api/v1/health" {
+        return next.run(req).await;
+    }
+    let authorized = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| {
+            raw.strip_prefix("Bearer ")
+                .or_else(|| raw.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .is_some_and(|presented| constant_time_eq(presented.as_bytes(), expected.as_bytes()));
+    if authorized {
+        next.run(req).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "Unauthorized", "code": "unauthorized"})),
+        )
+            .into_response()
+    }
 }
 
 async fn health(State(gateway): Gateway) -> Json<Value> {
-    Json(json!({"ok":true,"service":"spindle","runtimes":gateway.runtime_kinds()}))
+    let nodes = gateway.list_nodes().await;
+    Json(json!({
+        "ok": true,
+        "service": "spindle",
+        "runtimes": gateway.runtime_kinds(),
+        "nodes": nodes.len(),
+    }))
+}
+
+async fn nodes(State(gateway): Gateway) -> Json<Vec<NodeInfo>> {
+    Json(gateway.list_nodes().await)
 }
 
 async fn agents(State(gateway): Gateway) -> Json<Value> {
-    Json(gateway.list_agents())
+    Json(gateway.list_agents_with_nodes().await)
 }
 
 async fn reload(State(gateway): Gateway) -> ApiResult<Json<Value>> {
@@ -230,8 +297,9 @@ async fn post_message(
     Json(body): Json<Value>,
 ) -> ApiResult<Json<ContextEntry>> {
     let input: PostInput = scoped(id, body)?;
+    let cfg = gateway.config();
     let req = input
-        .into_request(gateway.config().copy.locale.as_deref())
+        .into_request(cfg.copy.locale.as_deref(), cfg.attachment_dir.as_deref())
         .await?;
     Ok(Json(gateway.post_message(req).await?))
 }

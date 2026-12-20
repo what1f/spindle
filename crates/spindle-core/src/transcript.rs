@@ -14,7 +14,7 @@ pub fn discover_latest_transcript(command: &str, cwd: &str, since: SystemTime) -
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(command);
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let home = home_dir()?;
     let cutoff = since.checked_sub(Duration::from_secs(2)).unwrap_or(since);
     discover_latest_transcript_in(&home, bin, cwd, cutoff)
 }
@@ -39,6 +39,27 @@ pub fn discover_latest_transcript_in(
 pub async fn read_latest_assistant_from_file(path: &Path) -> Option<String> {
     let content = tokio::fs::read_to_string(path).await.ok()?;
     extract_latest_assistant_from_jsonl(&content)
+}
+
+fn home_dir() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(home));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()) {
+            return Some(PathBuf::from(profile));
+        }
+        if let (Some(drive), Some(path)) = (
+            std::env::var_os("HOMEDRIVE").filter(|s| !s.is_empty()),
+            std::env::var_os("HOMEPATH").filter(|s| !s.is_empty()),
+        ) {
+            let mut combined = drive;
+            combined.push(path);
+            return Some(PathBuf::from(combined));
+        }
+    }
+    None
 }
 
 fn discover_claude(home: &Path, cwd: &str, cutoff: SystemTime) -> Option<PathBuf> {

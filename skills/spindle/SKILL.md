@@ -20,27 +20,29 @@ metadata:
 curl -fsSL https://raw.githubusercontent.com/what1f/spindle/main/install.sh | sh
 ```
 
-Windows PowerShell：
+Windows PowerShell（支持 x64 与 ARM64）：
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/what1f/spindle/main/install.ps1)))
 ```
 
-当前环境已提供 `spindle_*` MCP 工具时优先用 MCP，否则用 `spindle` CLI（客户端子命令默认输出 JSON）。不确定有哪些可用预设时运行 `spindle agents`，用户未指定时用默认的。命令报无法连接本地服务或缺少 IM 凭据时，停止重试，读 [references/setup.md](references/setup.md) 引导用户初始化。
+当前环境已提供 `spindle_*` MCP 工具时优先用 MCP，否则用 `spindle` CLI（客户端子命令默认输出 JSON）。不确定有哪些在线机器或可用预设时运行 `spindle nodes` / `spindle agents`，用户未指定时用默认的。命令报无法连接服务或缺少 IM 凭据时，停止重试，读 [references/setup.md](references/setup.md) 引导用户初始化。
 
 ## 常用命令
 
 用 `spindle <command> --help` 查看完整参数。
 
 ```sh
-# 查看服务健康、自检、热重载预设与可用预设
+# 查看服务健康、自检、在线节点与可用预设
 spindle status
 spindle doctor
 spindle reload
+spindle nodes
 spindle agents
 
-# 派发新 worker（简写：spindle <preset> "<任务>"）
+# 派发新 worker（简写：spindle <preset> "<任务>"；多机场景可加 --node 指定目标机器）
 spindle claude "排查登录接口偶发超时" --cwd /path/to/repo --platform feishu --chat-id oc_xxx
+spindle claude "排查 Windows 构建失败" --node win11-arm --cwd C:\repo --platform feishu --chat-id oc_xxx
 # 派发并在完成/需审批/失败时自动 @ 宿主 Bot 唤醒（飞书传 open_id:名称）
 spindle jimu "审查最近的 PR 改动" --cwd /path/to/repo --platform feishu --chat-id oc_xxx --notify ou_host:Dora
 # 给预设追加透传参数
@@ -73,6 +75,7 @@ spindle service restart
 
 核心路由参数（`spawn` / `<preset>` / `attach` 通用）：
 
+- `--node <name>`：目标执行机器名（通过 `spindle nodes` 查看）；省略时优先使用本机，或自动匹配唯一拥有该预设的在线节点。
 - `--platform <name>`：目标 IM 平台（内置 `feishu` / `slack` / `discord`，或自定义的插件平台名）；省略时使用服务默认平台。
 - `--chat-id <id>` 与 `--owner-open-id <id>` 二选一：群聊/频道传 `--chat-id`，私聊发起传 `--owner-open-id`（可附加 `--collaborator <id>` 拉协作者）。省略时落回配置文件里的默认目标。
 - `--cwd <dir>`：worker 工作目录；从 IM Bot 调用时务必显式传入目标仓库路径，不要依赖 Bot 自身当前目录。

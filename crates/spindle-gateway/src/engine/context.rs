@@ -30,13 +30,13 @@ impl SpindleGateway {
                 prompt.push_str("[Thread context since your last turn]\n");
             }
             write!(prompt, "- {}: ", entry.actor.name).unwrap();
-            append_message(&mut prompt, entry)?;
+            self.append_message(&mut prompt, session, entry).await?;
             prompt.push('\n');
         }
         if !prompt.is_empty() {
             writeln!(prompt, "\n[Current message from {}]", current.actor.name).unwrap();
         }
-        append_message(&mut prompt, current)?;
+        self.append_message(&mut prompt, session, current).await?;
         Ok(prompt)
     }
 
@@ -49,22 +49,33 @@ impl SpindleGateway {
         session.last_seen_entry_id = id;
         Ok(())
     }
-}
 
-fn append_message(prompt: &mut String, entry: &ContextEntry) -> SpindleResult<()> {
-    prompt.push_str(&entry.text);
-    if let Some(files) = entry.metadata.get("attachments") {
-        let attachments = Vec::<Attachment>::deserialize(files)
-            .map_err(|e| SpindleError::Internal(e.to_string()))?;
-        if !attachments.is_empty() {
-            if !entry.text.is_empty() {
-                prompt.push_str("\n\n");
-            }
-            prompt.push_str("[Attached files]");
-            for file in attachments {
-                write!(prompt, "\n- {} ({})", file.local_path, file.filename).unwrap();
+    async fn append_message(
+        &self,
+        prompt: &mut String,
+        session: &SessionRecord,
+        entry: &ContextEntry,
+    ) -> SpindleResult<()> {
+        prompt.push_str(&entry.text);
+        if let Some(files) = entry.metadata.get("attachments") {
+            let attachments = Vec::<Attachment>::deserialize(files)
+                .map_err(|e| SpindleError::Internal(e.to_string()))?;
+            if !attachments.is_empty() {
+                if !entry.text.is_empty() {
+                    prompt.push_str("\n\n");
+                }
+                prompt.push_str("[Attached files]");
+                for file in attachments {
+                    let delivered = self.stage_attachment_if_remote(session, &file).await;
+                    write!(
+                        prompt,
+                        "\n- {} ({})",
+                        delivered.local_path, delivered.filename
+                    )
+                    .unwrap();
+                }
             }
         }
+        Ok(())
     }
-    Ok(())
 }

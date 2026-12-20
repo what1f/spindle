@@ -67,7 +67,7 @@ pub(crate) fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str().filter(|s| !s.trim().is_empty())
 }
 
-fn path_segment(value: &str) -> String {
+pub(crate) fn path_segment(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
 
@@ -253,6 +253,10 @@ impl Client {
         };
         self.names.write().await.insert(id.into(), name.clone());
         name
+    }
+
+    pub(crate) async fn get_json(&self, path: &str) -> SpindleResult<Value> {
+        Ok(self.authorized(Method::GET, path, None).await?)
     }
 
     pub(crate) async fn api(

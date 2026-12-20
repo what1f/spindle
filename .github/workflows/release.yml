@@ -49,6 +49,11 @@ jobs:
             asset: spindle-windows-amd64.exe
             bin: spindle.exe
             smoke: true
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            asset: spindle-windows-arm64.exe
+            bin: spindle.exe
+            smoke: true
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

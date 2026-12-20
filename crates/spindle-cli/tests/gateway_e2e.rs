@@ -1114,6 +1114,7 @@ for line in sys.stdin:
     let session = gateway
         .spawn_session(spindle_gateway::SpawnRequest {
             platform: Some(platform.clone()),
+            node: None,
             agent: None,
             title: Some("Telegram Plugin E2E".into()),
             target: Some(ThreadTarget::Group {
@@ -1317,9 +1318,10 @@ async fn wait_notify_context_filter_reload_and_error_detail_e2e() {
     {
         let guard = im_state.lock().await;
         assert!(
-            guard.thread_posts.iter().any(|(_, msg)| {
-                msg.mentions.iter().any(|m| m.id == "ou_host_dora")
-            }),
+            guard
+                .thread_posts
+                .iter()
+                .any(|(_, msg)| { msg.mentions.iter().any(|m| m.id == "ou_host_dora") }),
             "expected watcher @mention post on turn completion"
         );
     }

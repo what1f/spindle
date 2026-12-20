@@ -14,4 +14,4 @@ pub use engine::{
     ContextQuery, GatewayConfig, PostRequest, ReconcileReport, SpawnRequest, SpindleGateway,
     WaitRequest, WaitResult,
 };
-pub use http::build_router;
+pub use http::{build_router, build_router_with_options};

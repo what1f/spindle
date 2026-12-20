@@ -285,6 +285,7 @@ async fn native_slack_socket_mode_and_gateway_e2e() {
     let session = gateway
         .spawn_session(SpawnRequest {
             platform: Some(ImPlatform::Slack),
+            node: None,
             agent: None,
             title: Some("Slack Task".into()),
             target: Some(ThreadTarget::Group {
@@ -617,6 +618,7 @@ async fn native_discord_gateway_v10_and_gateway_e2e() {
     let session = gateway
         .spawn_session(SpawnRequest {
             platform: Some(ImPlatform::Discord),
+            node: None,
             agent: None,
             title: Some("Discord Task".into()),
             target: Some(ThreadTarget::Group {
