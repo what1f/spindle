@@ -647,7 +647,9 @@ impl AgentSessionHandle for HerdrSessionHandle {
                 session.emit(AgentEvent::ToolCall {
                     tool_call_id,
                     title,
+                    kind: None,
                     status,
+                    detail: None,
                     summary,
                 });
             }

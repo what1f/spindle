@@ -11,7 +11,8 @@ pub use error::{SpindleError, SpindleResult};
 pub use ids::{ApprovalId, EntryId, EventSeq, ImPlatform, QuestionId, SessionId};
 pub use im::{
     ApprovalCardSpec, AskUserQuestionSpec, BotIdentity, CreateThreadRequest, ImPluginConfig,
-    ImTransport, InboundImEvent, OutboundMessage, StreamCardHandle,
+    ImTransport, InboundImEvent, OutboundMessage, StreamCardHandle, StreamSegment, StreamToolStep,
+    StreamTurn, ToolStepStatus,
 };
 pub use model::{
     Actor, ActorKind, AgentPreset, ApprovalDecision, ApprovalOption, ApprovalRecord,

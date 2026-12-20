@@ -113,7 +113,11 @@ pub enum AgentEvent {
     ToolCall {
         tool_call_id: String,
         title: String,
+        #[serde(default)]
+        kind: Option<String>,
         status: String,
+        #[serde(default)]
+        detail: Option<String>,
         #[serde(default)]
         summary: Option<String>,
     },

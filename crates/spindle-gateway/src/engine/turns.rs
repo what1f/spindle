@@ -16,11 +16,12 @@ impl SpindleGateway {
         active.handle.cancel_turn().await?;
         active.queued.clear();
         let mut result = Ok(());
-        if let Some(turn) = active.turn.take() {
+        if let Some(mut turn) = active.turn.take() {
             active.discard_cancelled_updates = true;
+            turn.finalize_thinking();
             result = turn
                 .card
-                .finish(&active.session.title, &turn.markdown, "cancelled")
+                .finish(&active.session.title, &turn.snapshot(), "cancelled")
                 .await;
         }
         for approval_id in active.approvals.keys().cloned().collect::<Vec<_>>() {
@@ -69,11 +70,7 @@ impl SpindleGateway {
         let outbound = self
             .record_outbound(&session.thread, card.message_id())
             .await;
-        active.turn = Some(Turn {
-            card,
-            markdown: String::new(),
-            tools: VecDeque::new(),
-        });
+        active.turn = Some(Turn::new(card));
         if let Err(err) = outbound {
             self.fail_turn(active).await?;
             return Err(err);
@@ -135,37 +132,39 @@ impl SpindleGateway {
         }
         let session = &active.session;
         match event {
-            AgentEvent::ThoughtDelta { .. } => {}
+            AgentEvent::ThoughtDelta { text } => {
+                if !text.is_empty()
+                    && let Some(turn) = &mut active.turn
+                {
+                    turn.push_thought(&text);
+                    turn.render().await?;
+                }
+            }
             AgentEvent::TextDelta { text } => {
-                if let Some(turn) = &mut active.turn {
-                    turn.markdown.push_str(&text);
+                if !text.is_empty()
+                    && let Some(turn) = &mut active.turn
+                {
+                    turn.push_text(&text);
                     turn.render().await?;
                 }
             }
             AgentEvent::ToolCall {
                 tool_call_id,
                 title,
+                kind,
                 status,
+                detail,
                 summary,
             } => {
-                let line = match status.as_str() {
-                    "completed" => format!("✓ {title}"),
-                    "failed" => format!("✗ {title}"),
-                    _ => format!("… {title}"),
-                };
                 if status == "completed" || status == "failed" {
                     self.store.append_context(NewContextEntry {
                         session_id: session.id.clone(), kind: ContextEntryKind::ToolCall,
-                        actor: worker(session), text: summary.unwrap_or_else(|| title.clone()),
-                        mentions: vec![], im_message_id: None, metadata: json!({"tool_call_id":tool_call_id, "title":title, "status":status})
+                        actor: worker(session), text: summary.clone().or_else(|| detail.clone()).unwrap_or_else(|| title.clone()),
+                        mentions: vec![], im_message_id: None, metadata: json!({"tool_call_id":tool_call_id, "title":title, "kind":kind, "status":status})
                     }).await?;
                 }
                 if let Some(turn) = &mut active.turn {
-                    turn.tools.retain(|(id, _)| *id != tool_call_id);
-                    turn.tools.push_back((tool_call_id, line));
-                    if turn.tools.len() > 3 {
-                        turn.tools.pop_front();
-                    }
+                    turn.upsert_tool(tool_call_id, title, kind, &status, detail, summary);
                     turn.render().await?;
                 }
             }
@@ -197,17 +196,21 @@ impl SpindleGateway {
                 active
                     .approvals
                     .retain(|id, _| active.hook_approvals.contains_key(id));
-                let turn = active.turn.take();
+                let mut turn = active.turn.take();
                 let mut text = final_text;
-                if text.is_empty()
-                    && let Some(turn) = &turn
-                {
-                    text = turn.markdown.clone();
+                if let Some(turn) = &mut turn {
+                    turn.finalize_thinking();
+                    let streamed = turn.answer_markdown();
+                    if text.is_empty() {
+                        text = streamed;
+                    } else if streamed.is_empty() {
+                        turn.push_text(&text);
+                    }
                 }
                 let display = match turn {
                     Some(turn) => turn
                         .card
-                        .finish(&session.title, &text, "done")
+                        .finish(&session.title, &turn.snapshot(), "done")
                         .await
                         .map(|_| turn.card.message_id().to_owned()),
                     None => {
@@ -243,8 +246,12 @@ impl SpindleGateway {
                     .await?;
                 self.emit(&active.session.id, EventKind::TurnCompleted, payload)
                     .await?;
-                self.notify_watchers(&active.session, EventKind::TurnCompleted, self.messages().done)
-                    .await;
+                self.notify_watchers(
+                    &active.session,
+                    EventKind::TurnCompleted,
+                    self.messages().done,
+                )
+                .await;
                 self.start_queued(active).await;
                 display?;
             }
@@ -261,10 +268,11 @@ impl SpindleGateway {
                         self.fail_turn(active).await?;
                     }
                 } else {
-                    if let Some(turn) = active.turn.take() {
+                    if let Some(mut turn) = active.turn.take() {
+                        turn.finalize_thinking();
                         let _ = turn
                             .card
-                            .finish(&session.title, &turn.markdown, "closed")
+                            .finish(&session.title, &turn.snapshot(), "closed")
                             .await;
                     }
                     self.set_state(&mut active.session, SessionState::Closed)
@@ -294,7 +302,15 @@ impl SpindleGateway {
         let session = &mut active.session;
         let message = self.messages().failed;
         let display = match active.turn.take() {
-            Some(turn) => turn.card.finish(&session.title, message, "failed").await,
+            Some(mut turn) => {
+                turn.finalize_thinking();
+                if turn.answer_markdown().is_empty() {
+                    turn.push_text(message);
+                }
+                turn.card
+                    .finish(&session.title, &turn.snapshot(), "failed")
+                    .await
+            }
             None => self.post_status_note(session, message).await,
         };
         active.approvals.clear();
@@ -313,17 +329,156 @@ impl SpindleGateway {
 }
 
 impl Turn {
-    async fn render(&self) -> SpindleResult<()> {
-        if self.tools.is_empty() {
-            return self.card.update_markdown(&self.markdown).await;
+    fn new(card: Box<dyn StreamCardHandle>) -> Self {
+        Self {
+            card,
+            segments: Vec::new(),
+            next_segment: 0,
+            thinking_started: HashMap::new(),
+            tool_started: HashMap::new(),
         }
-        let mut body = self.markdown.clone();
-        for (_, line) in &self.tools {
-            if !body.is_empty() {
-                body.push_str("\n\n");
+    }
+
+    fn next_id(&mut self, prefix: &str) -> String {
+        self.next_segment += 1;
+        format!("seg_{prefix}_{}", self.next_segment)
+    }
+
+    pub(super) fn finalize_thinking(&mut self) {
+        if let Some(StreamSegment::Thinking {
+            id,
+            elapsed_ms,
+            done,
+            ..
+        }) = self.segments.last_mut()
+            && !*done
+        {
+            *done = true;
+            if let Some(started) = self.thinking_started.remove(id) {
+                *elapsed_ms = Some(started.elapsed().as_millis() as u64);
             }
-            body.push_str(line);
         }
-        self.card.update_markdown(&body).await
+    }
+
+    fn push_thought(&mut self, delta: &str) {
+        if let Some(StreamSegment::Thinking {
+            text, done: false, ..
+        }) = self.segments.last_mut()
+        {
+            text.push_str(delta);
+            return;
+        }
+        let id = self.next_id("t");
+        self.thinking_started
+            .insert(id.clone(), tokio::time::Instant::now());
+        self.segments.push(StreamSegment::Thinking {
+            id,
+            text: delta.into(),
+            elapsed_ms: None,
+            done: false,
+        });
+    }
+
+    fn push_text(&mut self, delta: &str) {
+        self.finalize_thinking();
+        if let Some(StreamSegment::Markdown { text, .. }) = self.segments.last_mut() {
+            text.push_str(delta);
+            return;
+        }
+        let id = self.next_id("m");
+        self.segments.push(StreamSegment::Markdown {
+            id,
+            text: delta.into(),
+        });
+    }
+
+    fn upsert_tool(
+        &mut self,
+        tool_call_id: String,
+        title: String,
+        kind: Option<String>,
+        status: &str,
+        detail: Option<String>,
+        summary: Option<String>,
+    ) {
+        self.finalize_thinking();
+        let parsed_status = match status {
+            "completed" | "success" | "succeeded" => ToolStepStatus::Completed,
+            "failed" | "error" => ToolStepStatus::Failed,
+            _ => ToolStepStatus::Running,
+        };
+        let now = tokio::time::Instant::now();
+        let started = *self.tool_started.entry(tool_call_id.clone()).or_insert(now);
+        let elapsed_ms = if parsed_status == ToolStepStatus::Running {
+            None
+        } else {
+            self.tool_started.remove(&tool_call_id);
+            Some(started.elapsed().as_millis() as u64)
+        };
+        let output = if parsed_status == ToolStepStatus::Failed {
+            summary.filter(|s| Some(s.as_str()) != detail.as_deref() && !s.trim().is_empty())
+        } else {
+            None
+        };
+
+        for segment in self.segments.iter_mut().rev() {
+            if let StreamSegment::Tools { steps, .. } = segment
+                && let Some(existing) = steps.iter_mut().find(|step| step.id == tool_call_id)
+            {
+                if !title.is_empty() {
+                    existing.title = title;
+                }
+                if kind.is_some() {
+                    existing.kind = kind;
+                }
+                existing.status = parsed_status;
+                if detail.is_some() {
+                    existing.detail = detail;
+                }
+                if output.is_some() {
+                    existing.output = output;
+                }
+                if elapsed_ms.is_some() {
+                    existing.elapsed_ms = elapsed_ms;
+                }
+                return;
+            }
+        }
+
+        let step = StreamToolStep {
+            id: tool_call_id,
+            title,
+            kind,
+            status: parsed_status,
+            detail,
+            output,
+            elapsed_ms,
+        };
+        if let Some(StreamSegment::Tools { steps, .. }) = self.segments.last_mut() {
+            steps.push(step);
+            return;
+        }
+        let id = self.next_id("u");
+        self.segments.push(StreamSegment::Tools {
+            id,
+            steps: vec![step],
+        });
+    }
+
+    fn answer_markdown(&self) -> String {
+        StreamTurn {
+            segments: self.segments.clone(),
+        }
+        .answer_markdown()
+    }
+
+    pub(super) fn snapshot(&self) -> StreamTurn {
+        StreamTurn {
+            segments: self.segments.clone(),
+        }
+    }
+
+    async fn render(&self) -> SpindleResult<()> {
+        self.card.update(&self.snapshot()).await
     }
 }

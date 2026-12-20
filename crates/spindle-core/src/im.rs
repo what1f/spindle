@@ -116,16 +116,163 @@ pub enum InboundImEvent {
     },
 }
 
+/// Lifecycle status of a single tool invocation inside a streaming turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolStepStatus {
+    Running,
+    Completed,
+    Failed,
+}
+
+/// A single tool call rendered inside a streaming turn's tool group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamToolStep {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    pub status: ToolStepStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+}
+
+/// Ordered timeline segment within an agent turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StreamSegment {
+    Thinking {
+        id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
+        #[serde(default)]
+        done: bool,
+    },
+    Tools {
+        id: String,
+        steps: Vec<StreamToolStep>,
+    },
+    Markdown {
+        id: String,
+        text: String,
+    },
+}
+
+/// Structured snapshot of a streaming or finalized agent turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamTurn {
+    #[serde(default)]
+    pub segments: Vec<StreamSegment>,
+}
+
+impl StreamTurn {
+    /// Construct a turn containing a single markdown segment.
+    pub fn from_markdown(text: impl Into<String>) -> Self {
+        let text = text.into();
+        if text.is_empty() {
+            return Self::default();
+        }
+        Self {
+            segments: vec![StreamSegment::Markdown {
+                id: "seg_m_1".into(),
+                text,
+            }],
+        }
+    }
+
+    /// Join all assistant markdown segments into a single document.
+    pub fn answer_markdown(&self) -> String {
+        self.segments
+            .iter()
+            .filter_map(|seg| match seg {
+                StreamSegment::Markdown { text, .. } if !text.is_empty() => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    /// Plain-text preview (no Markdown punctuation) for chat list summaries.
+    pub fn plain_summary(&self, max_chars: usize) -> String {
+        let answer = self.answer_markdown();
+        let source = if !answer.trim().is_empty() {
+            answer
+        } else {
+            self.segments
+                .iter()
+                .rev()
+                .find_map(|seg| match seg {
+                    StreamSegment::Thinking { text, .. } if !text.trim().is_empty() => {
+                        Some(text.clone())
+                    }
+                    StreamSegment::Tools { steps, .. } => {
+                        steps.last().map(|step| step.title.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default()
+        };
+        let cleaned: String = source
+            .chars()
+            .filter(|c| !matches!(c, '*' | '_' | '`' | '#' | '>' | '[' | ']' | '~'))
+            .map(|c| if c.is_whitespace() { ' ' } else { c })
+            .collect();
+        let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.chars().count() <= max_chars {
+            collapsed
+        } else {
+            collapsed.chars().take(max_chars).collect()
+        }
+    }
+
+    /// Compact flat markdown for IM platforms without collapsible panels.
+    pub fn to_flat_markdown(&self, include_tools: bool) -> String {
+        let mut parts = Vec::new();
+        for seg in &self.segments {
+            match seg {
+                StreamSegment::Thinking { .. } => {}
+                StreamSegment::Tools { steps, .. } if include_tools => {
+                    let lines: Vec<String> = steps
+                        .iter()
+                        .map(|step| {
+                            let mark = match step.status {
+                                ToolStepStatus::Running => "…",
+                                ToolStepStatus::Completed => "✓",
+                                ToolStepStatus::Failed => "✗",
+                            };
+                            format!("{mark} {}", step.title)
+                        })
+                        .collect();
+                    if !lines.is_empty() {
+                        parts.push(lines.join("\n"));
+                    }
+                }
+                StreamSegment::Tools { .. } => {}
+                StreamSegment::Markdown { text, .. } if !text.is_empty() => {
+                    parts.push(text.clone());
+                }
+                StreamSegment::Markdown { .. } => {}
+            }
+        }
+        parts.join("\n\n")
+    }
+}
+
 /// Handle for updating a single streaming progress card inside a thread.
 #[async_trait]
 pub trait StreamCardHandle: Send + Sync {
     fn message_id(&self) -> &str;
 
-    /// Update cumulative markdown body while the agent is streaming.
-    async fn update_markdown(&self, markdown: &str) -> SpindleResult<()>;
+    /// Update structured turn timeline while the agent is streaming.
+    async fn update(&self, turn: &StreamTurn) -> SpindleResult<()>;
 
-    /// Finalize the card when a turn finishes or fails.
-    async fn finish(&self, title: &str, markdown: &str, status_tag: &str) -> SpindleResult<()>;
+    /// Finalize the card when a turn finishes, fails, or is cancelled.
+    async fn finish(&self, title: &str, turn: &StreamTurn, status_tag: &str) -> SpindleResult<()>;
 }
 
 #[async_trait]

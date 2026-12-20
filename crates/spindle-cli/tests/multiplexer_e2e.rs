@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use spindle_core::{
     ActorKind, AgentRuntime, ApprovalCardSpec, BotIdentity, ContextEntryKind, CreateThreadRequest,
     EventKind, ImPlatform, ImTransport, InboundImEvent, OutboundMessage, SessionId, SpindleEvent,
-    SpindleResult, StreamCardHandle, ThreadRef, ThreadTarget,
+    SpindleResult, StreamCardHandle, StreamTurn, ThreadRef, ThreadTarget,
 };
 use spindle_gateway::{GatewayConfig, SpindleGateway, build_router};
 use spindle_herdr::HerdrRuntime;
@@ -58,14 +58,14 @@ impl StreamCardHandle for FakeCard {
         &self.id
     }
 
-    async fn update_markdown(&self, _markdown: &str) -> SpindleResult<()> {
+    async fn update(&self, _turn: &StreamTurn) -> SpindleResult<()> {
         Ok(())
     }
 
-    async fn finish(&self, title: &str, markdown: &str, status_tag: &str) -> SpindleResult<()> {
+    async fn finish(&self, title: &str, turn: &StreamTurn, status_tag: &str) -> SpindleResult<()> {
         self.state.lock().await.stream_finishes.push((
             title.to_owned(),
-            markdown.to_owned(),
+            turn.to_flat_markdown(false),
             status_tag.to_owned(),
         ));
         Ok(())

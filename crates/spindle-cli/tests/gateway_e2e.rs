@@ -4,8 +4,8 @@ use spindle_acp::AcpRuntime;
 use spindle_core::{
     Actor, ActorKind, AgentPreset, ApprovalCardSpec, AskUserQuestionSpec, Attachment, BotIdentity,
     CreateThreadRequest, EventKind, ImPlatform, ImPluginConfig, ImTransport, InboundImEvent,
-    Mention, OutboundMessage, SessionId, SpindleEvent, SpindleResult, StreamCardHandle, ThreadRef,
-    ThreadTarget,
+    Mention, OutboundMessage, SessionId, SpindleEvent, SpindleResult, StreamCardHandle, StreamTurn,
+    ThreadRef, ThreadTarget,
 };
 use spindle_gateway::{GatewayConfig, SpindleGateway, build_router};
 use spindle_plugin::PluginImTransport;
@@ -78,19 +78,19 @@ impl StreamCardHandle for MockStreamCard {
         &self.message_id
     }
 
-    async fn update_markdown(&self, markdown: &str) -> SpindleResult<()> {
+    async fn update(&self, turn: &StreamTurn) -> SpindleResult<()> {
         self.state
             .lock()
             .await
             .stream_updates
-            .push(markdown.to_owned());
+            .push(turn.to_flat_markdown(true));
         Ok(())
     }
 
-    async fn finish(&self, title: &str, markdown: &str, status_tag: &str) -> SpindleResult<()> {
+    async fn finish(&self, title: &str, turn: &StreamTurn, status_tag: &str) -> SpindleResult<()> {
         self.state.lock().await.stream_finishes.push((
             title.to_owned(),
-            markdown.to_owned(),
+            turn.to_flat_markdown(false),
             status_tag.to_owned(),
         ));
         Ok(())

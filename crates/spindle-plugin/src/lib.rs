@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use spindle_core::{
     ApprovalCardSpec, AskUserQuestionSpec, BotIdentity, CreateThreadRequest, ImPlatform,
     ImPluginConfig, ImTransport, InboundImEvent, OutboundMessage, SpindleResult, StreamCardHandle,
-    ThreadRef,
+    StreamTurn, ThreadRef,
 };
 use std::{fmt, sync::Arc};
 use tokio::sync::{OnceCell, mpsc};
@@ -80,23 +80,28 @@ impl StreamCardHandle for PluginStreamCardHandle {
         &self.message_id
     }
 
-    async fn update_markdown(&self, markdown: &str) -> SpindleResult<()> {
+    async fn update(&self, turn: &StreamTurn) -> SpindleResult<()> {
         self.transport
             .update(
                 "stream_update",
-                json!({ "message_id": self.message_id, "markdown": markdown }),
+                json!({
+                    "message_id": self.message_id,
+                    "markdown": turn.to_flat_markdown(true),
+                    "turn": turn,
+                }),
             )
             .await
     }
 
-    async fn finish(&self, title: &str, markdown: &str, status_tag: &str) -> SpindleResult<()> {
+    async fn finish(&self, title: &str, turn: &StreamTurn, status_tag: &str) -> SpindleResult<()> {
         self.transport
             .update(
                 "stream_finish",
                 json!({
                     "message_id": self.message_id,
                     "title": title,
-                    "markdown": markdown,
+                    "markdown": turn.to_flat_markdown(false),
+                    "turn": turn,
                     "status_tag": status_tag,
                 }),
             )

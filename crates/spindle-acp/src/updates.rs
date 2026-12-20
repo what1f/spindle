@@ -22,6 +22,49 @@ pub(super) struct Updates {
     waiters: JoinSet<()>,
 }
 
+fn truncate_line(text: &str, max_chars: usize) -> String {
+    let single = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if single.chars().count() <= max_chars {
+        single
+    } else {
+        let mut out: String = single.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn input_detail(tool: &acp::ToolCall) -> Option<String> {
+    if let Some(input) = &tool.raw_input {
+        for key in [
+            "command",
+            "cmd",
+            "path",
+            "file_path",
+            "filePath",
+            "pattern",
+            "query",
+            "url",
+            "description",
+        ] {
+            if let Some(value) = input.get(key).and_then(Value::as_str) {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    return Some(truncate_line(trimmed, 140));
+                }
+            }
+        }
+    }
+    tool.locations
+        .first()
+        .map(|loc| truncate_line(&loc.path.display().to_string(), 140))
+        .filter(|s| !s.is_empty())
+}
+
 fn summary(tool: &acp::ToolCall) -> Option<String> {
     let parts: Vec<_> = tool
         .content
@@ -39,14 +82,7 @@ fn summary(tool: &acp::ToolCall) -> Option<String> {
     if !parts.is_empty() {
         return Some(parts.join("\n"));
     }
-    tool.raw_input
-        .as_ref()
-        .and_then(|input| {
-            ["description", "command", "path", "url"]
-                .iter()
-                .find_map(|key| input[key].as_str())
-        })
-        .map(str::to_owned)
+    input_detail(tool)
 }
 
 impl Updates {
@@ -79,10 +115,13 @@ impl Updates {
             _ => return None,
         };
         let tool = self.patch_tool(patch);
+        let kind = json!(tool.kind).as_str().map(str::to_owned);
         Some(AgentEvent::ToolCall {
             tool_call_id: tool.tool_call_id.to_string(),
             title: tool.title.clone(),
+            kind,
             status: json!(tool.status).as_str()?.to_owned(),
+            detail: input_detail(tool),
             summary: summary(tool),
         })
     }

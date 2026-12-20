@@ -1,6 +1,6 @@
 use crate::{blocks::Card, client::SlackClient, copy::Copy};
 use async_trait::async_trait;
-use spindle_core::{SpindleResult, StreamCardHandle, ThreadRef};
+use spindle_core::{SpindleResult, StreamCardHandle, StreamTurn, ThreadRef};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::Mutex,
@@ -55,18 +55,19 @@ impl StreamCardHandle for Stream {
         &self.ts
     }
 
-    async fn update_markdown(&self, markdown: &str) -> SpindleResult<()> {
+    async fn update(&self, turn: &StreamTurn) -> SpindleResult<()> {
+        let markdown = turn.to_flat_markdown(true);
         let mut state = self.state.lock().await;
         if state.finished {
             return Ok(());
         }
         if let Some(pending) = &mut state.pending {
-            markdown.clone_into(pending);
+            *pending = markdown;
             return Ok(());
         }
         let deadline = state.last_edit.map(|t| t + Duration::from_millis(400));
         if let Some(deadline) = deadline.filter(|t| *t > Instant::now()) {
-            state.pending = Some(markdown.into());
+            state.pending = Some(markdown);
             let stream = self.clone();
             tokio::spawn(async move {
                 sleep_until(deadline).await;
@@ -79,13 +80,14 @@ impl StreamCardHandle for Stream {
             });
             return Ok(());
         }
-        self.edit(&mut state, markdown).await
+        self.edit(&mut state, &markdown).await
     }
 
-    async fn finish(&self, title: &str, markdown: &str, status_tag: &str) -> SpindleResult<()> {
+    async fn finish(&self, title: &str, turn: &StreamTurn, status_tag: &str) -> SpindleResult<()> {
         let mut state = self.state.lock().await;
         state.pending = None;
-        let mut card = Card::new(title, markdown);
+        let markdown = turn.to_flat_markdown(false);
+        let mut card = Card::new(title, &markdown);
         card.status(Copy::new(&self.client.config.copy).status(status_tag));
         self.client.update(&self.channel, &self.ts, card).await?;
         state.finished = true;

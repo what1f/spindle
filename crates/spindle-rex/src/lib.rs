@@ -488,7 +488,9 @@ impl AgentSessionHandle for RexSessionHandle {
                 let _ = self.session.tx.send(AgentEvent::ToolCall {
                     tool_call_id,
                     title,
+                    kind: None,
                     status,
+                    detail: None,
                     summary,
                 });
             }

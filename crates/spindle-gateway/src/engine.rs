@@ -48,8 +48,10 @@ impl ActiveSession {
 
 struct Turn {
     card: Box<dyn StreamCardHandle>,
-    markdown: String,
-    tools: VecDeque<(String, String)>,
+    segments: Vec<StreamSegment>,
+    next_segment: usize,
+    thinking_started: HashMap<String, tokio::time::Instant>,
+    tool_started: HashMap<String, tokio::time::Instant>,
 }
 
 type LiveSession = Arc<Mutex<ActiveSession>>;
@@ -1068,10 +1070,11 @@ impl SpindleGateway {
             }
             active.exited = true;
             active.queued.clear();
-            if let Some(turn) = active.turn.take() {
+            if let Some(mut turn) = active.turn.take() {
+                turn.finalize_thinking();
                 let _ = turn
                     .card
-                    .finish(&active.session.title, &turn.markdown, "closed")
+                    .finish(&active.session.title, &turn.snapshot(), "closed")
                     .await;
             }
             &mut active.session

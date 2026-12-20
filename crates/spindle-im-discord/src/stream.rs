@@ -3,7 +3,7 @@ use crate::{
     components::{BLUE, GRAY, embed},
 };
 use async_trait::async_trait;
-use spindle_core::{SpindleResult, StreamCardHandle};
+use spindle_core::{SpindleResult, StreamCardHandle, StreamTurn};
 use std::{borrow::Cow, sync::Arc, time::Duration};
 use tokio::{
     sync::Mutex,
@@ -88,12 +88,13 @@ impl StreamCardHandle for Handle {
         &self.0.message
     }
 
-    async fn update_markdown(&self, markdown: &str) -> SpindleResult<()> {
+    async fn update(&self, turn: &StreamTurn) -> SpindleResult<()> {
+        let markdown = turn.to_flat_markdown(true);
         let mut state = self.0.state.lock().await;
         if state.finishing {
             return Ok(());
         }
-        state.pending = Some(markdown.into());
+        state.pending = Some(markdown);
         if state.scheduled {
             return Ok(());
         }
@@ -114,13 +115,14 @@ impl StreamCardHandle for Handle {
         Ok(())
     }
 
-    async fn finish(&self, title: &str, markdown: &str, status_tag: &str) -> SpindleResult<()> {
+    async fn finish(&self, title: &str, turn: &StreamTurn, status_tag: &str) -> SpindleResult<()> {
         let mut state = self.0.state.lock().await;
         if state.finished {
             return Ok(());
         }
         state.finishing = true;
         state.pending = None;
+        let markdown = turn.to_flat_markdown(false);
         let color = match status_tag {
             "done" | "completed" | "success" => 0x57f287,
             "failed" | "error" => 0xed4245,
@@ -131,7 +133,7 @@ impl StreamCardHandle for Handle {
             .patch(
                 &self.0.channel,
                 &self.0.message,
-                embed(title, markdown, color),
+                embed(title, &markdown, color),
             )
             .await?;
         state.finished = true;
