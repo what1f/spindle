@@ -2,8 +2,8 @@
 name: spindle
 description: 用 spindle 把后台编码 Agent（Claude Code、Codex、Jimu、Pi 或自定义工具）1:1 绑定到飞书、Slack、Discord 或自定义 IM 线程，让用户、IM Bot 和编码 Worker 在同一线程里协作。当用户或 IM Bot 说「拉个线程让 Claude/Codex 做」「开个话题跟进」「把终端接到飞书/Slack/Discord」「用 spindle 派个 worker」「看下线程进度」「关掉这个会话」「接入自定义 Agent/IM」，或需要把耗时编码、修 Bug、Code Review 交给后台 Agent 在独立线程完成时使用。普通问答或只需本机终端运行、不需要 IM 线程协作时不用。
 metadata:
-  version: "0.1.0" # x-release-please-version
-  requires: "spindle>=0.1.0"
+  version: "0.2.0" # x-release-please-version
+  requires: "spindle>=0.2.0"
 ---
 
 # spindle
